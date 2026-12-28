@@ -118,8 +118,15 @@ curl -s -X POST -H "$H" -H 'Content-Type: application/json' -d '{"upiId":"you@ba
 curl -s -X POST -H "$H" http://127.0.0.1:6100/api/v1/admin/upi-accounts/<account id>/activate
 ```
 
-The merchant webhook URL must be `https://upi.<domain>/youpi/webhook` and its secret goes in
-`YOUPI_WEBHOOK_SECRET` (Merchant Admin on port 6001, reachable with `ssh -L 6001:127.0.0.1:6001`).
+The merchant's webhook must point at the bridge and share the secret you put in `YOUPI_WEBHOOK_SECRET`:
+
+```bash
+curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
+  -d '{"merchantId":"<id>","businessName":"Your Brand","webhookUrl":"https://upi.<domain>/youpi/webhook","webhookSecret":"<YOUPI_WEBHOOK_SECRET>"}' \
+  http://127.0.0.1:6100/api/v1/admin/merchant-settings
+```
+
+(The same settings are editable in Merchant Admin on port 6001, reachable with `ssh -L 6001:127.0.0.1:6001`.)
 
 **SMS observer.** The gateway refuses new payments until an observer is paired and heartbeating.
 
