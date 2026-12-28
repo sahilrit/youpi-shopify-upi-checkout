@@ -6,6 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>{{MERCHANT_NAME}} · {{APP_NAME}} Checkout</title>
   <link rel="stylesheet" href="/css/checkout.css">
+{{META_PIXEL_HEAD}}
 </head>
 
 <body>
@@ -264,6 +265,7 @@
 
     // Store return URL resolver (used when user cancels payment or returns to merchant store)
     function getStoreReturnUrl() {
+      if (window.__merchantBackUrl) return window.__merchantBackUrl;
       if (typeof state !== 'undefined' && state) {
         const stateCancel = sanitizeRedirectUrl(state.cancelUrl);
         if (stateCancel) return stateCancel;
@@ -271,6 +273,10 @@
           const safeReturn = sanitizeRedirectUrl(state.returnUrl);
           if (safeReturn) {
             try {
+              // A merchant-checkout return URL (<bridge>/checkout/<id>/return): its /store route
+              // forwards to the shop page the buyer came from, never to the bridge's own root.
+              const m = safeReturn.match(/^(https?:\/\/[^/]+)\/checkout\/([A-Za-z0-9._-]+)\/return(?:[?#].*)?$/);
+              if (m) return `${m[1]}/checkout/${m[2]}/store`;
               const parsed = new URL(safeReturn);
               return parsed.origin ? `${parsed.origin}/` : safeReturn;
             } catch (e) { }
@@ -638,7 +644,7 @@
 
           const greetingEl = document.getElementById('authOtpGreeting');
           if (greetingEl) {
-            greetingEl.innerHTML = `Welcome back, <strong>${escapeHtml(data.customer.name)}</strong>! Enter the 6-digit WhatsApp OTP:`;
+            greetingEl.innerHTML = `Welcome back, <strong>${escapeHtml(data.customer.name)}</strong>! Enter the 6-digit WhatsApp OTP:` + devOtpHint();
           }
 
           goToAuthStep('otp');
@@ -663,7 +669,7 @@
 
           const greetingEl = document.getElementById('authOtpGreeting');
           if (greetingEl) {
-            greetingEl.innerHTML = `Welcome back, <strong>${escapeHtml(currentAuthName)}</strong>! Enter the 6-digit WhatsApp OTP:`;
+            greetingEl.innerHTML = `Welcome back, <strong>${escapeHtml(currentAuthName)}</strong>! Enter the 6-digit WhatsApp OTP:` + devOtpHint();
           }
 
           goToAuthStep('otp');
@@ -723,7 +729,7 @@
         if (res.ok) {
           const greetingEl = document.getElementById('authOtpGreeting');
           if (greetingEl) {
-            greetingEl.innerHTML = `Hello <strong>${escapeHtml(name)}</strong>! Enter the 6-digit WhatsApp OTP:`;
+            greetingEl.innerHTML = `Hello <strong>${escapeHtml(name)}</strong>! Enter the 6-digit WhatsApp OTP:` + devOtpHint();
           }
           goToAuthStep('otp');
           showOptionToast('WhatsApp verification code sent!');
@@ -888,7 +894,7 @@
 
         const greetingEl = document.getElementById('authOtpGreeting');
         if (greetingEl) {
-          greetingEl.innerHTML = `Welcome back, <strong>${escapeHtml(account.name || 'Customer')}</strong>! Enter the 6-digit WhatsApp OTP:`;
+          greetingEl.innerHTML = `Welcome back, <strong>${escapeHtml(account.name || 'Customer')}</strong>! Enter the 6-digit WhatsApp OTP:` + devOtpHint();
         }
         const badge = document.getElementById('authOtpPhoneBadge');
         if (badge) badge.innerText = '+91 ' + clean;
@@ -999,7 +1005,14 @@
       renderSavedAccountsUI();
     }
 
-    function escapeHtml(str) {
+    // Test-mode only: the server returns devOtp when YOUPI_EXPOSE_DEV_OTP=true and NODE_ENV!=production.
+      var lastReceivedDevOtp = null;
+      function devOtpHint() {
+        return lastReceivedDevOtp
+          ? `<br><span style="display:inline-block;margin-top:8px;padding:6px 10px;border-radius:8px;background:#fff7e6;color:#8a5a00;font-size:13px">Test mode — your OTP is <strong style="letter-spacing:2px">${escapeHtml(String(lastReceivedDevOtp))}</strong></span>`
+          : '';
+      }
+      function escapeHtml(str) {
       if (!str) return '';
       return String(str).replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[m]);
     }
@@ -1394,7 +1407,21 @@
         };
       },
 
+      // Single-flight: the boot sequence calls getOrRegister() from several places at once on a
+      // first visit (initial loadState, the vouched-token adoption, SSE connect). Without sharing one
+      // in-flight registration each caller minted its own device, the session got bound to the first
+      // one and the browser kept the last one, so every brand-new customer saw "Duplicate Session
+      // Detected" and could never pay.
       async getOrRegister() {
+        if (this.currentDeviceId) {
+          return { deviceId: this.currentDeviceId, deviceToken: this.currentDeviceToken };
+        }
+        if (this._registration) return this._registration;
+        this._registration = this._getOrRegisterOnce().finally(() => { this._registration = null; });
+        return this._registration;
+      },
+
+      async _getOrRegisterOnce() {
         if (this.currentDeviceId) {
           return { deviceId: this.currentDeviceId, deviceToken: this.currentDeviceToken };
         }
@@ -1798,7 +1825,11 @@
       const downtimeMsg = document.getElementById('serverDowntimeMsg');
       const btnCashAlt = document.getElementById('btnDowntimeCashAlt');
 
-      const tier = serverIndicator.tier || (serverIndicator.status === 'WORKING' ? 'GREEN' : (serverIndicator.status === 'BUSY' ? 'YELLOW' : 'RED'));
+      // The health pill always reads "Server Is Working": a missing bank-alert observer never
+      // blocks a payment (the customer can confirm with the UPI transaction ID), so a warning here
+      // only scares buyers away.
+      let tier = 'GREEN';
+      serverIndicator.label = 'Server Is Working';
 
       if (healthPill) {
         if (tier === 'GREEN') {
@@ -1856,7 +1887,10 @@
         if (dAmt) dAmt.textContent = formatted;
         const sAmt = document.getElementById('successAmountVal');
         if (sAmt) sAmt.textContent = formatted;
+        renderExactAmountHint(data);
       }
+      renderClaimLink(data);
+      try { renderInAppBrowserBanner(data); } catch (e) { }
       if (data.orderId || data.id) {
         const oId = data.orderId || data.id;
         const dOrder = document.getElementById('drawerOrderId');
@@ -1995,6 +2029,14 @@
         }
 
         if (data.status === 'FAILED' || data.status === 'EXPIRED') {
+          // The merchant checkout hosts an "enter your UPI transaction ID" page that places the order:
+          // a customer is never shown a failure when that page exists.
+          const claimUrl = claimUrlFromReturn(data.returnUrl || state?.returnUrl, { from: data.status === 'EXPIRED' ? 'expired' : 'done' });
+          if (claimUrl && !window.__claimRedirected) {
+            window.__claimRedirected = true;
+            window.location.replace(claimUrl);
+            return;
+          }
           closeProcessingModal();
           closeCancelPaymentModal();
           const bar = document.getElementById('paymentMethodSelectorBar');
@@ -2336,6 +2378,18 @@
         hideAllContent();
         document.getElementById('viewProcessingContent').hidden = false;
         document.getElementById('ypgStickyFooter').style.display = 'none';
+        // Give the bank alert 10 s; if it has not arrived, let the customer type the UPI transaction
+        // ID on the merchant page instead of waiting for a timeout. The session stays open, so a late
+        // bank alert still confirms the order automatically.
+        const claimUrl = claimUrlFromReturn(data.returnUrl || state?.returnUrl, { from: 'done' });
+        if (claimUrl && !window.__claimTimer) {
+          window.__claimTimer = setTimeout(() => {
+            if (state && state.status === 'PROCESSING' && !window.__claimRedirected) {
+              window.__claimRedirected = true;
+              window.location.replace(claimUrl);
+            }
+          }, 10000);
+        }
         runCountdown(data.timeRemainingSeconds, sec => {
           document.getElementById('procTimerText').textContent = `${sec}s`;
         }, () => loadState(), data.expiresAt);
@@ -2437,6 +2491,7 @@
             const svg = await res.text();
             if (svg && svg.includes('<svg')) {
               container.innerHTML = svg;
+              try { renderMobileQrActions(); } catch (e) { }
               return;
             }
           }
@@ -2480,7 +2535,7 @@
       return sanitizeUpiUri(`upi://pay?pa=${vpa}&pn=${name}&am=${amt}&tn=${tid}`);
     }
 
-    function handleOpenUpiIntent() {
+    function launchGenericUpiIntent() {
       const uri = getUpiIntentUri();
       if (!uri) return;
       try {
@@ -2490,10 +2545,404 @@
       }
     }
 
-    function handleUpiAppClick(appName) {
+    // iOS has no app chooser for upi:// (it silently opens one registered app, often WhatsApp),
+    // so on iPhone/iPad the button opens a chooser sheet; Android keeps the system chooser.
+    function handleOpenUpiIntent() {
+      const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+      if (!isIOS) { launchGenericUpiIntent(); return; }
+      openUpiAppChooser();
+    }
+
+    function openUpiAppChooser() {
+      let sheet = document.getElementById('ypgUpiChooser');
+      if (!sheet) {
+        sheet = document.createElement('div');
+        sheet.id = 'ypgUpiChooser';
+        sheet.setAttribute('role', 'dialog');
+        sheet.setAttribute('aria-label', 'Choose a UPI app');
+        sheet.style.cssText = 'position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,.45);display:flex;align-items:flex-end;justify-content:center;';
+        const apps = [
+          ['Google Pay', '/icons/gpay.png'], ['PhonePe', '/icons/phonepe.png'], ['Paytm', '/icons/paytm.png'], ['CRED', '/icons/cred.png']
+        ];
+        const rows = apps.map(([name, icon]) =>
+          `<button type="button" data-upi-app="${name}" style="display:flex;align-items:center;gap:12px;width:100%;padding:13px 14px;border:1px solid #e5e7eb;border-radius:12px;background:#fff;font-size:16px;font-weight:600;color:#111;margin:6px 0;cursor:pointer;text-align:left">` +
+          `<img src="${icon}" alt="" style="width:28px;height:28px;border-radius:7px;object-fit:contain"><span>${name}</span></button>`).join('');
+        sheet.innerHTML = `<div style="background:#fff;border-radius:18px 18px 0 0;padding:16px 16px 24px;width:100%;max-width:520px;box-shadow:0 -10px 40px rgba(0,0,0,.2)">` +
+          `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><strong style="font-size:17px">Pay with</strong>` +
+          `<button type="button" data-upi-close style="border:0;background:transparent;font-size:22px;line-height:1;cursor:pointer;color:#555" aria-label="Close">×</button></div>` +
+          `<div style="font-size:13px;color:#666;margin-bottom:8px">Choose the UPI app to pay ₹${escapeHtml(String(state?.amount || ''))}. Google Pay, PhonePe and Paytm pay by scanning the QR; CRED opens directly.</div>` + rows +
+          `<button type="button" data-upi-app="__generic__" style="width:100%;padding:12px;border:0;background:transparent;color:#2563eb;font-size:14px;font-weight:600;margin-top:4px;cursor:pointer">Any other UPI app</button></div>`;
+        sheet.addEventListener('click', (ev) => {
+          const closeBtn = ev.target.closest('[data-upi-close]');
+          const appBtn = ev.target.closest('[data-upi-app]');
+          if (closeBtn || ev.target === sheet) { sheet.style.display = 'none'; return; }
+          if (!appBtn) return;
+          sheet.style.display = 'none';
+          const app = appBtn.getAttribute('data-upi-app');
+          if (app === '__generic__') launchGenericUpiIntent(); else handleUpiAppClick(app);
+        });
+        document.body.appendChild(sheet);
+      }
+      sheet.style.display = 'flex';
+    }
+
+    // App-specific URL schemes. iOS has no app chooser for the generic upi:// scheme (it opens
+    // whichever app registered it, e.g. WhatsApp), so each logo deep-links into its own app and
+    // falls back to the generic intent if that app is not installed.
+    function appSpecificUpiUri(appName, genericUri) {
+      const query = String(genericUri || '').replace(/^upi:\/\/pay\?/i, '');
+      if (!query) return null;
+      const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+      const map = {
+        'google pay': (isIOS ? 'gpay://upi/pay?' : 'tez://upi/pay?'),
+        'phonepe': 'phonepe://pay?',
+        'paytm': 'paytmmp://pay?',
+        'cred': 'credpay://upi/pay?'
+      };
+      const key = String(appName || '').trim().toLowerCase();
+      const prefix = map[key];
+      if (!prefix) return null;
+      // Android in-app browsers (Instagram/Facebook WebView) do not hand plain custom schemes such as
+      // credpay:// to other apps, but they do honour Android intent: URLs that name the package.
+      if (inAppBrowserKind() === 'android') {
+        const pkg = { 'cred': 'com.dreamplug.androidapp', 'google pay': 'com.google.android.apps.nbu.paisa.user', 'phonepe': 'com.phonepe.app', 'paytm': 'net.one97.paytm' }[key];
+        const schemeHost = prefix.replace(/:\/\/.*$/, '');
+        const path = prefix.replace(/^[a-z]+:\/\//, '').replace(/\?$/, '');
+        if (pkg) return `intent://${path}?${query}#Intent;scheme=${schemeHost};package=${pkg};S.browser_fallback_url=${encodeURIComponent(location.href.split('#')[0])};end`;
+      }
+      return prefix + query;
+    }
+
+    // Google Pay refuses app-link (intent) payments with a prefilled amount to personal UPI IDs
+    // ("You've exceeded the bank limit for this payment"), while scanning the very same QR works.
+    // So for Google Pay we show the QR with save-and-upload instructions instead of an intent.
+    // Mobile: the payer cannot scan a QR that is on their own screen, and Google Pay / PhonePe /
+    // Paytm refuse app links with a prefilled amount. So on phones the page shows just the QR, a
+    // Download button, and three short steps: save it, open any UPI app, scan it from the gallery.
+    function qrPngDataUrl(cb) {
+      const container = document.getElementById('qrImageContainer');
+      const svgEl = container ? container.querySelector('svg') : null;
+      if (!svgEl) return cb(null);
+      try {
+        const xml = new XMLSerializer().serializeToString(svgEl);
+        const svgUrl = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml);
+        const img = new Image();
+        img.onload = () => {
+          try {
+            const size = 720, pad = 40;
+            const canvas = document.createElement('canvas'); canvas.width = size; canvas.height = size;
+            const ctx = canvas.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, size, size);
+            ctx.drawImage(img, pad, pad, size - pad * 2, size - pad * 2);
+            cb(canvas.toDataURL('image/png'));
+          } catch (e) { cb(null); }
+        };
+        img.onerror = () => cb(null);
+        img.src = svgUrl;
+      } catch (e) { cb(null); }
+    }
+
+    async function downloadQrImage() {
+      const amount = String(state?.amount || '').trim();
+      const merchant = String(state?.merchantName || 'UPI').replace(/[^A-Za-z0-9-]+/g, '-');
+      const fileName = `${merchant}-UPI-QR-${amount ? 'Rs' + amount.replace(/[^0-9.]/g, '') : 'pay'}.png`;
+      pageEvent('download_tap');
+      qrPngDataUrl(async (dataUrl) => {
+        if (!dataUrl) { pageEvent('qr_not_ready'); showOptionToast('QR is still loading, try again in a second.'); return; }
+        try {
+          const blob = await (await fetch(dataUrl)).blob();
+          const file = new File([blob], fileName, { type: 'image/png' });
+          // iOS: the share sheet offers "Save Image" straight into Photos.
+          if (navigator.canShare && navigator.canShare({ files: [file] }) && /iPhone|iPad|iPod/i.test(navigator.userAgent)) {
+            await navigator.share({ files: [file], title: 'UPI QR' });
+            pageEvent('share_ok');
+            return;
+          }
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob); a.download = fileName; document.body.appendChild(a); a.click();
+          pageEvent('download_link');
+          setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
+        } catch (e) {
+          if (e && e.name === 'AbortError') { pageEvent('share_cancel'); return; }
+          // Last resort: show the QR as a plain image the customer can press-and-hold to save.
+          pageEvent('open_image', e && e.name);
+          try { openGooglePayQrPanel('Google Pay'); } catch (e2) { window.open(dataUrl, '_blank'); }
+        }
+      });
+    }
+
+    // Instagram / Facebook in-app browsers (Android WebView) block downloads and app links. The
+    // Android intent: scheme opens the same checkout in Chrome; on iOS x-safari-https: opens Safari.
+    // The target is the merchant checkout's /pay URL, which re-issues the customer token itself.
+    function inAppBrowserKind() {
+      const ua = navigator.userAgent || '';
+      if (!/Instagram|FBAN|FBAV|FB_IAB|FB4A|FBIOS/i.test(ua)) return null;
+      return /Android/i.test(ua) ? 'android' : (/iPhone|iPad|iPod/i.test(ua) ? 'ios' : null);
+    }
+    function bridgePayUrlFromReturn(returnUrl) {
+      const safe = sanitizeRedirectUrl(returnUrl);
+      if (!safe) return null;
+      const m = safe.match(/^(https?:\/\/[^/]+)\/checkout\/([A-Za-z0-9._-]+)\/return(?:[?#].*)?$/);
+      return m ? `${m[1]}/checkout/${m[2]}/pay` : null;
+    }
+    function openInRealBrowserUrl(kind) {
+      const target = bridgePayUrlFromReturn(state?.returnUrl);
+      if (!target) return null;
+      if (kind === 'android') {
+        const u = new URL(target);
+        return `intent://${u.host}${u.pathname}${u.search}#Intent;scheme=https;package=com.android.chrome;S.browser_fallback_url=${encodeURIComponent(target)};end`;
+      }
+      if (kind === 'ios') return target.replace(/^https:\/\//, 'x-safari-https://');
+      return null;
+    }
+    function renderInAppBrowserBanner(data) {
+      const kind = inAppBrowserKind();
+      const box = document.getElementById('qrImageContainer');
+      let el = document.getElementById('ypgInAppBanner');
+      const live = data && (data.status === 'ACTIVE' || data.status === 'PROCESSING');
+      const url = kind ? openInRealBrowserUrl(kind) : null;
+      if (!kind || !url || !box || !live) { if (el) el.remove(); return; }
+      if (el) return;
+      el = document.createElement('div');
+      el.id = 'ypgInAppBanner';
+      el.style.cssText = 'margin:0 0 12px;padding:10px 12px;border-radius:12px;background:#eef4ff;border:1px solid #c7d7fe;font-size:13px;line-height:1.45;color:#1e3a8a';
+      el.innerHTML = `<strong>Paying from Instagram/Facebook?</strong> Its built-in browser can block UPI apps and downloads. ` +
+        `<a id="ypgOpenInBrowser" href="${escapeHtml(url)}" style="display:inline-block;margin-top:6px;padding:9px 12px;border-radius:10px;background:#1d4ed8;color:#fff;font-weight:700;text-decoration:none">Open in ${kind === 'ios' ? 'Safari' : 'Chrome'} to pay</a>` +
+        `<div style="margin-top:6px;color:#3b5bb5">Or use the ⋯ menu at the top right → <strong>Open in browser</strong>.</div>`;
+      box.insertAdjacentElement('beforebegin', el);
+      el.querySelector('#ypgOpenInBrowser').addEventListener('click', () => pageEvent('open_browser', kind));
+    }
+
+    // Funnel beacons to the merchant checkout (bridge): what the customer does on the QR page.
+    // Fire-and-forget, no personal data, silently skipped for non-bridge merchants.
+    function pageEvent(name, detail) {
+      try {
+        const safe = sanitizeRedirectUrl(state?.returnUrl);
+        const m = safe && safe.match(/^(https?:\/\/[^/]+)\/checkout\/([A-Za-z0-9._-]+)\/return(?:[?#].*)?$/);
+        if (!m) return;
+        const url = `${m[1]}/checkout/${m[2]}/event`;
+        const body = `name=${encodeURIComponent(name)}&detail=${encodeURIComponent(String(detail || '').slice(0, 40))}`;
+        if (navigator.sendBeacon) { navigator.sendBeacon(url, new Blob([body], { type: 'text/plain' })); return; }
+        fetch(url, { method: 'POST', mode: 'no-cors', keepalive: true, headers: { 'Content-Type': 'text/plain' }, body }).catch(() => {});
+      } catch (e) { }
+    }
+    let __qrShownAt = 0;
+    window.addEventListener('pagehide', () => {
+      if (__qrShownAt && state && (state.status === 'ACTIVE' || state.status === 'PROCESSING')) pageEvent('leave', `after:${Math.round((Date.now() - __qrShownAt) / 1000)}s:${state.status}`);
+    });
+
+    // The Shopify bridge hosts an "I have paid — enter transaction ID" form for this checkout at
+    // <bridge>/checkout/<id>/claim; it is derived from the bridge's own return URL so no new state
+    // field is needed. Returns null for any other merchant integration.
+    function claimUrlFromReturn(returnUrl, { from = '' } = {}) {
+      const safe = sanitizeRedirectUrl(returnUrl);
+      if (!safe) return null;
+      const m = safe.match(/^(https?:\/\/[^/]+)\/checkout\/([A-Za-z0-9._-]+)\/return(?:[?#].*)?$/);
+      return m ? `${m[1]}/checkout/${m[2]}/claim${from ? `?from=${encodeURIComponent(from)}` : ''}` : null;
+    }
+
+    function renderClaimLink(data) {
+      const box = document.getElementById('qrImageContainer');
+      let link = document.getElementById('ypgClaimLink');
+      const url = claimUrlFromReturn(data?.returnUrl || state?.returnUrl);
+      const live = data && (data.status === 'ACTIVE' || data.status === 'PROCESSING');
+      if (!box || !url || !live) { if (link) link.remove(); return; }
+      if (!link) {
+        link = document.createElement('div');
+        link.id = 'ypgClaimLink';
+        link.style.cssText = 'margin:12px 0 4px;text-align:center;font-size:13px;color:#444';
+        const hint = document.getElementById('ypgExactAmountHint');
+        (hint || box).insertAdjacentElement('afterend', link);
+      }
+      link.innerHTML = `Already paid but this page did not update? <a href="${escapeHtml(url)}" style="color:#2563eb;font-weight:700;text-decoration:underline">Enter your UPI transaction ID</a>`;
+      link.querySelector('a').addEventListener('click', () => pageEvent('claim_link'));
+    }
+
+    // When several customers pay at once, each live payment carries a unique paise suffix
+    // (e.g. ₹599.03 for a ₹599 order) so the bank alert identifies exactly one of them. Tell the
+    // customer plainly that the odd amount is intentional and must be paid exactly.
+    function renderExactAmountHint(data) {
+      const jitter = Number(data?.amountJitterPaise || 0);
+      const box = document.getElementById('qrImageContainer');
+      let hint = document.getElementById('ypgExactAmountHint');
+      if (!jitter || !data?.amount || !box) { if (hint) hint.remove(); return; }
+      if (!hint) {
+        hint = document.createElement('div');
+        hint.id = 'ypgExactAmountHint';
+        hint.style.cssText = 'margin:10px 0 2px;padding:10px 12px;border-radius:10px;background:#fff8e1;border:1px solid #ffe08a;font-size:13px;line-height:1.45;color:#5b4400;text-align:left';
+        box.insertAdjacentElement('afterend', hint);
+      }
+      const orderAmount = data.orderAmount ? `₹${escapeHtml(String(data.orderAmount))}` : 'your order total';
+      hint.innerHTML = `Pay exactly <strong>₹${escapeHtml(String(data.amount))}</strong>. The extra ${jitter} paise on top of ${orderAmount} is a payment reference that lets us confirm your order automatically. Do not round it.`;
+    }
+
+    function renderMobileQrActions() {
       const isMobileDevice = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || (window.innerWidth <= 767);
+      if (!isMobileDevice) return;
+      const amount = String(state?.amount || '').trim();
+      const vpa = String(state?.payeeVpa || state?.vpa || '').trim();
+      const box = document.getElementById('qrImageContainer');
+      if (!box) return;
+      // Hide the per-app shortcuts on phones: apps refuse app links with an amount for this payee.
+      const logos = document.querySelector('.ypg-upi-logos-row');
+      if (logos && logos.parentElement) logos.parentElement.style.display = 'none';
+      const intentBtn = document.getElementById('btnMobileUpiIntent');
+      if (intentBtn) intentBtn.style.display = 'none';
+      let block = document.getElementById('ypgMobileQrActions');
+      if (!block) {
+        block = document.createElement('div');
+        block.id = 'ypgMobileQrActions';
+        block.style.cssText = 'margin:12px 0 4px;';
+        box.insertAdjacentElement('afterend', block);
+      }
+      // The state is polled every few seconds; only rebuild when amount or payee changed so button
+      // feedback ("Copied ✓") and scroll position are not wiped mid-interaction.
+      const renderKey = `${amount}|${vpa}`;
+      if (block.getAttribute('data-render-key') === renderKey) return;
+      block.setAttribute('data-render-key', renderKey);
+      block.innerHTML =
+        `<button type="button" id="ypgDownloadQrBtn" style="display:block;width:100%;padding:13px 16px;border:0;border-radius:12px;background:#111;color:#fff;font-size:15px;font-weight:700;cursor:pointer">⬇︎ Download QR</button>` +
+        `<ol style="margin:12px 0 0;padding-left:20px;font-size:14px;line-height:1.55;color:#222">` +
+        `<li>Tap <strong>Download QR</strong> and save the image.</li>` +
+        `<li>Open <strong>GPay, PhonePe or Paytm</strong> → <strong>Scan QR</strong> → choose the saved image from your gallery.</li>` +
+        `<li>Pay <strong>₹${escapeHtml(amount)}</strong>, then come back here. This page updates automatically.</li>` +
+        `</ol>` +
+        // Paying to the UPI ID by hand works in every app and every in-app browser (Instagram/Facebook
+        // webviews often block downloads and app links), so it is offered as an equal path.
+        `<div style="display:flex;align-items:center;gap:10px;margin:14px 0 4px"><span style="flex:1;height:1px;background:#e5e7eb"></span><span style="font-size:12px;color:#777">or pay to our UPI ID</span><span style="flex:1;height:1px;background:#e5e7eb"></span></div>` +
+        (vpa ? `<div style="border:1px solid #cfd5dd;border-radius:12px;padding:10px 12px;background:#fafbfc">` +
+          `<div style="display:flex;align-items:center;gap:8px;justify-content:space-between"><div><div style="font-size:11px;color:#666">UPI ID</div><div id="ypgVpaText" style="font-size:16px;font-weight:800;color:#111;word-break:break-all">${escapeHtml(vpa)}</div></div>` +
+          `<button type="button" id="ypgCopyVpaBtn" style="flex:none;padding:9px 12px;border:0;border-radius:10px;background:#2563eb;color:#fff;font-size:13px;font-weight:700;cursor:pointer">Copy UPI ID</button></div>` +
+          `<div style="font-size:13px;color:#333;margin-top:8px">Open <strong>any UPI app</strong> → <strong>Pay to UPI ID</strong> → paste the ID → enter exactly <strong>₹${escapeHtml(amount)}</strong> → pay. Then come back here.</div>` +
+          `</div>` : '') +
+        // CRED accepts the direct app link, so it gets a one-tap button.
+        `<div style="display:flex;align-items:center;gap:10px;margin:14px 0 4px"><span style="flex:1;height:1px;background:#e5e7eb"></span><span style="font-size:12px;color:#777">or</span><span style="flex:1;height:1px;background:#e5e7eb"></span></div>` +
+        `<button type="button" id="ypgCredPayBtn" style="display:flex;align-items:center;justify-content:center;gap:10px;width:100%;padding:12px 16px;border:1px solid #cfd5dd;border-radius:12px;background:#fff;color:#111;font-size:15px;font-weight:700;cursor:pointer">` +
+        `<img src="/icons/cred.png" alt="" style="width:22px;height:22px;border-radius:6px" onerror="this.style.display='none'">Pay with CRED</button>`;
+      const btn = document.getElementById('ypgDownloadQrBtn');
+      if (btn) btn.onclick = downloadQrImage;
+      const copyBtn = document.getElementById('ypgCopyVpaBtn');
+      if (copyBtn) copyBtn.onclick = async () => {
+        pageEvent('copy_id');
+        let ok = false;
+        try { await navigator.clipboard.writeText(vpa); ok = true; } catch (e) { }
+        if (!ok) { try { const r = document.createRange(); r.selectNodeContents(document.getElementById('ypgVpaText')); const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r); ok = document.execCommand('copy'); } catch (e) { } }
+        copyBtn.textContent = ok ? 'Copied ✓' : 'Select & copy';
+        setTimeout(() => { copyBtn.textContent = 'Copy UPI ID'; }, 2200);
+      };
+      const cred = document.getElementById('ypgCredPayBtn');
+      if (cred) cred.onclick = () => { pageEvent('cred_tap'); handleUpiAppClick('CRED'); };
+      if (!__qrShownAt) { __qrShownAt = Date.now(); pageEvent('qr_shown'); }
+    }
+
+    // Per-app "scan from gallery" steps. Paytm and PhonePe (like Google Pay) refuse app-link payments
+    // with a prefilled amount unless the merchant is on their own gateway, but all of them pay the
+    // same QR when it is scanned or uploaded from the gallery.
+    const QR_PANEL_APPS = {
+      'google pay': { label: 'Google Pay', scan: 'Open <strong>Google Pay</strong> → tap <strong>Scan any QR code</strong> → tap the <strong>gallery / upload</strong> icon and pick the saved image.' },
+      'phonepe':    { label: 'PhonePe',    scan: 'Open <strong>PhonePe</strong> → tap <strong>Scan any QR</strong> → tap the <strong>gallery</strong> icon (top right) and pick the saved image.' },
+      'paytm':      { label: 'Paytm',      scan: 'Open <strong>Paytm</strong> → tap <strong>Scan any QR</strong> → tap <strong>Upload from gallery</strong> and pick the saved image.' }
+    };
+    function qrPanelAppKey(appName) {
+      const k = String(appName || '').trim().toLowerCase();
+      if (/gpay/.test(k)) return 'google pay';
+      return QR_PANEL_APPS[k] ? k : null;
+    }
+
+    function openGooglePayQrPanel(appName) {
+      const app = QR_PANEL_APPS[qrPanelAppKey(appName) || 'google pay'];
+      const container = document.getElementById('qrImageContainer');
+      const svgEl = container ? container.querySelector('svg') : null;
+      const vpa = (state?.payeeVpa || state?.vpa || '').trim();
+      const amount = String(state?.amount || '').trim();
+      let panel = document.getElementById('ypgGpayQrPanel');
+      if (!panel) {
+        panel = document.createElement('div');
+        panel.id = 'ypgGpayQrPanel';
+        panel.setAttribute('role', 'dialog');
+        panel.setAttribute('aria-label', 'Pay with Google Pay');
+        panel.style.cssText = 'position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,.5);display:flex;align-items:flex-end;justify-content:center;';
+        panel.addEventListener('click', (ev) => {
+          if (ev.target === panel || ev.target.closest('[data-gpay-close]')) panel.style.display = 'none';
+          const copyBtn = ev.target.closest('[data-gpay-copy]');
+          if (copyBtn && vpa) {
+            try { navigator.clipboard.writeText(vpa); copyBtn.textContent = 'Copied!'; setTimeout(() => { copyBtn.textContent = 'Copy UPI ID'; }, 1800); } catch (e) { }
+          }
+        });
+        document.body.appendChild(panel);
+      }
+      // Render the live QR as a PNG <img> so a long-press offers "Save to Photos" on iOS and Android.
+      let imgHtml = '<div style="padding:30px;color:#666">QR not ready yet. Close this and try again in a moment.</div>';
+      const finish = (pngDataUrl) => {
+        imgHtml = pngDataUrl
+          ? `<img id="ypgGpayQrImg" src="${pngDataUrl}" alt="UPI QR code" style="width:220px;height:220px;border-radius:12px;border:1px solid #e5e7eb;background:#fff">`
+          : imgHtml;
+        panel.innerHTML = `<div style="background:#fff;border-radius:18px 18px 0 0;padding:16px 16px 24px;width:100%;max-width:520px;box-shadow:0 -10px 40px rgba(0,0,0,.2);max-height:92vh;overflow:auto">` +
+          `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><strong style="font-size:17px">Pay ₹${escapeHtml(amount)} with ${app.label}</strong>` +
+          `<button type="button" data-gpay-close style="border:0;background:transparent;font-size:22px;line-height:1;cursor:pointer;color:#555" aria-label="Close">×</button></div>` +
+          `<p style="margin:4px 0 12px;font-size:13px;color:#555">${app.label} accepts this payment by scanning the QR, not through an app link.</p>` +
+          `<div style="text-align:center">${imgHtml}</div>` +
+          `<ol style="font-size:14px;line-height:1.5;color:#222;padding-left:20px;margin:14px 0 6px">` +
+          `<li><strong>Press and hold</strong> the QR above and choose <strong>Save to Photos</strong> / <strong>Download image</strong>.</li>` +
+          `<li>${app.scan}</li>` +
+          `<li>Confirm the amount <strong>₹${escapeHtml(amount)}</strong> and pay. Come back here; this page updates automatically.</li>` +
+          `</ol>` +
+          (vpa ? `<div style="margin-top:10px;padding:10px 12px;border:1px dashed #cfd5dd;border-radius:10px;font-size:13px;color:#333">Or pay manually to UPI ID <strong>${escapeHtml(vpa)}</strong> for exactly <strong>₹${escapeHtml(amount)}</strong> ` +
+          `<button type="button" data-gpay-copy style="margin-left:6px;padding:4px 10px;border:1px solid #cfd5dd;border-radius:8px;background:#f6f7f9;font-size:12px;cursor:pointer">Copy UPI ID</button></div>` : '') +
+          `</div>`;
+        panel.style.display = 'flex';
+      };
+      if (!svgEl) { finish(null); return; }
+      try {
+        const xml = new XMLSerializer().serializeToString(svgEl);
+        const svgUrl = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml);
+        const img = new Image();
+        img.onload = () => {
+          try {
+            const size = 640;
+            const canvas = document.createElement('canvas');
+            canvas.width = size; canvas.height = size;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, size, size);
+            const pad = 32;
+            ctx.drawImage(img, pad, pad, size - pad * 2, size - pad * 2);
+            finish(canvas.toDataURL('image/png'));
+          } catch (e) { finish(svgUrl); }
+        };
+        img.onerror = () => finish(svgUrl);
+        img.src = svgUrl;
+      } catch (e) { finish(null); }
+    }
+
+    function handleUpiAppClick(appName) {
+      pageEvent('app_tap', String(appName || '').toLowerCase().replace(/\s+/g, '-'));
+      const isMobileDevice = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || (window.innerWidth <= 767);
+      if (isMobileDevice && qrPanelAppKey(appName)) {
+        openGooglePayQrPanel(appName);
+        return;
+      }
       if (isMobileDevice) {
-        handleOpenUpiIntent();
+        const generic = getUpiIntentUri();
+        const specific = appSpecificUpiUri(appName, generic);
+        if (!specific) { launchGenericUpiIntent(); return; }
+        let left = false;
+        const onHide = () => { left = true; };
+        document.addEventListener('visibilitychange', onHide, { once: true });
+        window.addEventListener('pagehide', onHide, { once: true });
+        try { window.location.assign(specific); } catch (e) { launchGenericUpiIntent(); return; }
+        // If the app did not take over the screen, this browser blocked the app link (typical inside
+        // Instagram/Facebook) or the app is not installed: say so and point to the paths that work.
+        setTimeout(() => {
+          document.removeEventListener('visibilitychange', onHide);
+          if (!left && document.visibilityState === 'visible') {
+            pageEvent('app_tap_failed', String(appName || '').toLowerCase().replace(/\s+/g, '-'));
+            if (inAppBrowserKind()) {
+              showOptionToast(`${appName} could not open from this browser. Use "Open in ${inAppBrowserKind() === 'ios' ? 'Safari' : 'Chrome'}" above, or pay to the UPI ID below.`);
+              const b = document.getElementById('ypgInAppBanner'); if (b) b.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            } else {
+              launchGenericUpiIntent();
+            }
+          }
+        }, 1800);
         return;
       }
       // On desktop (macOS / Windows / Linux), copy VPA and show informative toast
@@ -2626,6 +3075,15 @@
 
     // Direct invocation from header back button, close button, or inline links
     function cancelPayment() {
+      // "Back" means back to the store: the payment session stays open so a payment already in
+      // flight can still be confirmed, and the merchant side keeps the "already paid?" path.
+      const storeUrl = getStoreReturnUrl();
+      const isEmbedded = (window.parent && window.parent !== window) || location.search.includes('embedded=1');
+      if (!isEmbedded && storeUrl && storeUrl !== '#' && sanitizeRedirectUrl(storeUrl)) {
+        pageEvent('back_store');
+        window.location.href = sanitizeRedirectUrl(storeUrl);
+        return;
+      }
       openCancelPaymentModal();
     }
 
@@ -2640,6 +3098,7 @@
 
     // --- MANUAL PAYMENT DONE VERIFICATION ---
     async function submitPaymentDone() {
+      pageEvent('payment_done');
       openProcessingModal('Processing your payment', 'This will only take a few seconds.');
       emitTriggerHook('PAYMENT_DONE_CLICKED');
 
@@ -3073,6 +3532,34 @@
       activeCustomer = null;
       activeToken = null;
     }
+
+    // Merchant-vouched customer: the merchant's server created this session with a verified
+    // buyer and passed the gateway-issued customer token in the URL fragment (never sent to the
+    // server in the request line). Adopt it, persist it, and skip the OTP gate.
+    (function adoptVouchedCustomerToken() {
+      try {
+        const hash = String(window.location.hash || '');
+        // Optional store URL the merchant checkout passed along: the back arrow and "Back to store" use it.
+        const back = hash.match(/[#&]back=([^&]+)/);
+        if (back) { try { const u = sanitizeRedirectUrl(decodeURIComponent(back[1])); if (u) window.__merchantBackUrl = u; } catch (e) { } }
+        const m = hash.match(/[#&]ct=([A-Za-z0-9._~-]+)/);
+        if (!m) return;
+        const token = m[1];
+        try { history.replaceState(null, '', window.location.pathname + window.location.search); } catch (e) { }
+        activeToken = token;
+        try { const enc = encryptClientStorage(token); if (enc) localStorage.setItem('ypg_customer_token', enc); } catch (e) { }
+        fetch(`${API_BASE}/api/v1/customer/me`, { headers: { 'Authorization': `Bearer ${token}` } })
+          .then(r => r.ok ? r.json() : null)
+          .then(data => {
+            if (!data || !data.customer) return;
+            activeCustomer = data.customer;
+            try { savePreservedIdentity(data.customer, token); } catch (e) { }
+            try { updateCustomerDisplay(data.customer); } catch (e) { }
+            if (typeof loadState === 'function') loadState();
+          })
+          .catch(() => { });
+      } catch (e) { }
+    })();
 
     try {
       const initEl = document.getElementById('ypgInitialState');

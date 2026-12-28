@@ -53,6 +53,7 @@ console.log('• Customer Checkout Portal:     http://localhost:7000/checkout/:i
 console.log('• YOUPI Showcase Store:        http://localhost:5000 (toggleable)');
 console.log('• Gmail Payment Observer:       http://localhost:6003');
 console.log('• Google Messages / SMS Obs:    http://localhost:6002');
+console.log('• Shopify Bridge:               http://localhost:6200 (see docs/SHOPIFY_INTEGRATION.md)');
 console.log('====================================================');
 console.log('Press Ctrl+C to stop all services gracefully.');
 

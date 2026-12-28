@@ -138,14 +138,15 @@ describe('Phase 9D: Release-Candidate Verification Suite', () => {
       const { defaultMerchant } = runMigrations(testDb);
       const acct = new ReceivingAccountRepository(testDb).findActiveForMerchant(defaultMerchant.id);
 
-      // Drop unique index to simulate legacy database state
+      // Drop unique indexes to simulate legacy database state
       testDb.exec('DROP INDEX IF EXISTS idx_single_active_session;');
       testDb.exec('DROP INDEX IF EXISTS idx_one_slot_per_receiving_account;');
+      testDb.exec('DROP INDEX IF EXISTS idx_unique_live_charge_amount;');
 
-      // Insert two duplicate active sessions on the same receiving account
+      // Insert two active sessions with the SAME payable amount on the same receiving account
       testDb.run(`
         INSERT INTO payment_sessions (id, merchant_id, receiving_account_id, order_id, amount_paise, status)
-        VALUES ('dup_1', ?, ?, 'ord_dup_1', 1000, 'ACTIVE')
+        VALUES ('dup_1', ?, ?, 'ord_dup_1', 2000, 'ACTIVE')
       `, [defaultMerchant.id, acct.id]);
       testDb.run(`
         INSERT INTO payment_sessions (id, merchant_id, receiving_account_id, order_id, amount_paise, status)
@@ -155,7 +156,7 @@ describe('Phase 9D: Release-Candidate Verification Suite', () => {
       // runMigrations must halt with explicit preflight error
       assert.throws(() => {
         runMigrations(testDb);
-      }, /\[migrate\] Cannot apply idx_single_active_session: Detected 1 receiving account\(s\) with multiple active\/processing sessions/);
+      }, /\[migrate\] Cannot apply idx_single_active_session: Detected 1 receiving account\(s\) with multiple active\/processing sessions sharing a payable amount/);
 
       // Resolving duplicate active state allows migration to proceed cleanly
       testDb.run("UPDATE payment_sessions SET status = 'EXPIRED' WHERE id = 'dup_1'");
@@ -166,14 +167,15 @@ describe('Phase 9D: Release-Candidate Verification Suite', () => {
       testDb.close();
     });
 
-    test('1.2: Both PostgreSQL and SQLite schemas define idx_one_slot_per_receiving_account identically', async () => {
+    test('1.2: Both PostgreSQL and SQLite schemas define idx_unique_live_charge_amount identically', async () => {
       const fs = await import('node:fs');
       const sqliteSchema = fs.readFileSync('packages/db/src/sqlite-schema.sql', 'utf8');
       const pgSchema = fs.readFileSync('packages/db/src/schema.sql', 'utf8');
 
-      const expectedIndexClause = 'idx_one_slot_per_receiving_account';
-      assert.ok(sqliteSchema.includes(expectedIndexClause), 'SQLite schema must declare idx_one_slot_per_receiving_account');
-      assert.ok(pgSchema.includes(expectedIndexClause), 'PostgreSQL schema must declare idx_one_slot_per_receiving_account');
+      const expectedIndexClause = 'idx_unique_live_charge_amount';
+      assert.ok(sqliteSchema.includes(expectedIndexClause), 'SQLite schema must declare idx_unique_live_charge_amount');
+      assert.ok(pgSchema.includes(expectedIndexClause), 'PostgreSQL schema must declare idx_unique_live_charge_amount');
+      assert.ok(!sqliteSchema.includes('idx_one_slot_per_receiving_account'), 'the retired one-slot index must not be recreated by the schema');
     });
   });
 

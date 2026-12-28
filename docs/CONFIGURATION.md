@@ -19,6 +19,7 @@
 | `JWT_SECRET` | `32+ chars` | Secret key for customer and admin session tokens |
 | `PAYMENT_ACTIVE_WINDOW_MS` | `300000` | Duration of active payment slot (5 minutes = 300,000ms) |
 | `PAYMENT_PROCESSING_WINDOW_MS` | `30000` | Duration of verification slot (30 seconds = 30,000ms) |
+| `PAYMENT_MAX_CONCURRENT_SLOTS` | `1` | Live payments allowed at once per receiving UPI ID (1–100). Each live payment gets a unique payable amount (order amount + 0–99 paise) so bank alerts stay attributable; further customers queue. |
 | `LATE_OBSERVATION_WINDOW_MS` | `1800000` | Safety window for matching late observations (30 minutes) |
 | `ANDROID_ENROLLMENT_SECRET` | auto-generated | Secret used to authorize device QR pairing. If unset, a random value is created in `data/.secrets/android_enrollment_secret` |
 | `ADMIN_API_TOKEN` | auto-generated | Bearer token required by `/api/v1/admin/*` (the Merchant Admin page asks for it once per tab). If unset, a random value is created in `data/.secrets/admin_api_token` |

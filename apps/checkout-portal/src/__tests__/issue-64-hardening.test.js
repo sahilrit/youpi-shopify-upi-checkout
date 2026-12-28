@@ -161,6 +161,10 @@ describe('Issue #64 hardening: returnUrl, branding sinks, postMessage, framing',
         CHECKOUT_FRAME_ANCESTORS: 'https://shop.example.com'
       });
       assert.ok(configured['Content-Security-Policy'].includes("frame-ancestors 'self' https://shop.example.com"));
+      const withBridge = checkoutFrameHeaders({ NODE_ENV: 'production', YOUPI_ALLOWED_RETURN_ORIGINS: 'https://shop.example.com,https://bridge.example.com', META_PIXEL_ID: '123' })['Content-Security-Policy'];
+      assert.ok(withBridge.includes("connect-src 'self' data: blob: https://shop.example.com https://bridge.example.com https://www.facebook.com https://connect.facebook.net"), withBridge);
+      assert.ok(withBridge.includes("script-src 'self' 'unsafe-inline' https://connect.facebook.net"), withBridge);
+      assert.ok(checkoutFrameHeaders({ NODE_ENV: 'production' })['Content-Security-Policy'].includes("connect-src 'self' data: blob:;"));
     });
   });
 

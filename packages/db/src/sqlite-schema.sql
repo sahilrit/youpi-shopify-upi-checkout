@@ -124,6 +124,10 @@ CREATE TABLE IF NOT EXISTS payment_sessions (
     manual_reviewed_by TEXT,
     manual_reviewed_at TEXT,
     manual_review_reason TEXT,
+    -- Exact payable amount shown to the customer: amount_paise plus a 0-99 paise suffix that is
+    -- unique among the live sessions on the receiving account, so a bank credit alert (which only
+    -- carries the amount) identifies exactly one session. NULL means "same as amount_paise".
+    charge_amount_paise INTEGER,
     metadata TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -137,11 +141,12 @@ CREATE INDEX IF NOT EXISTS idx_payment_sessions_device ON payment_sessions (devi
 CREATE UNIQUE INDEX IF NOT EXISTS idx_single_active_session_per_order
   ON payment_sessions (merchant_id, order_id)
   WHERE status NOT IN ('FAILED', 'EXPIRED', 'CANCELLED');
--- Slot exclusivity is a database invariant, not an application convention: at most one
--- session per receiving account may occupy the slot (ACTIVE or PROCESSING) at any time.
--- Concurrent writers are rejected by the engine instead of relying on lock contention.
-CREATE UNIQUE INDEX IF NOT EXISTS idx_one_slot_per_receiving_account
-  ON payment_sessions (receiving_account_id)
+-- Slot exclusivity is a database invariant, not an application convention: among the live
+-- sessions (ACTIVE or PROCESSING) on a receiving account every payable amount is unique, so a
+-- bank credit alert can be attributed to exactly one session. PAYMENT_MAX_CONCURRENT_SLOTS
+-- bounds how many live sessions the engine opens; the index guarantees they never collide.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_live_charge_amount
+  ON payment_sessions (receiving_account_id, COALESCE(charge_amount_paise, amount_paise))
   WHERE status IN ('ACTIVE', 'PROCESSING') AND receiving_account_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_sessions_attributed_obs
   ON payment_sessions (attributed_observation_id)

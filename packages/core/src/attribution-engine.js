@@ -396,10 +396,10 @@ export class AttributionEngine {
         reason: 'MANUAL_UPI_REQUIRES_ADMIN_BANK_VERIFICATION'
       };
     }
-    if (!currentSession || (currentSession.amountPaise !== normalizedObs.amountPaise)) {
+    if (!currentSession || (payableOf(currentSession) !== normalizedObs.amountPaise)) {
       const matchRows = this.sessionRepo.db.query(`
         SELECT * FROM payment_sessions
-        WHERE receiving_account_id = ? AND status IN ('ACTIVE', 'PROCESSING') AND method <> 'MANUAL_UPI' AND amount_paise = ?
+        WHERE receiving_account_id = ? AND status IN ('ACTIVE', 'PROCESSING') AND method <> 'MANUAL_UPI' AND COALESCE(charge_amount_paise, amount_paise) = ?
       `, [normalizedObs.receivingAccountId, Number(normalizedObs.amountPaise)]);
       if (matchRows.length > 1) {
         return this.holdAmbiguous(
@@ -417,7 +417,7 @@ export class AttributionEngine {
       // Even if targetSessionId was not specified and currentSession matched amount, verify no other live session shares this amount
       const matchRows = this.sessionRepo.db.query(`
         SELECT * FROM payment_sessions
-        WHERE receiving_account_id = ? AND status IN ('ACTIVE', 'PROCESSING') AND amount_paise = ?
+        WHERE receiving_account_id = ? AND status IN ('ACTIVE', 'PROCESSING') AND COALESCE(charge_amount_paise, amount_paise) = ?
       `, [normalizedObs.receivingAccountId, Number(normalizedObs.amountPaise)]);
       if (matchRows.length > 1) {
         return this.holdAmbiguous(
@@ -433,7 +433,7 @@ export class AttributionEngine {
       const isEligibleStatus = [PaymentStatus.ACTIVE, PaymentStatus.PROCESSING].includes(currentSession.status);
 
       // Invariant Check 2: Exact Amount Match (in integer paise)
-      const isAmountMatch = currentSession.amountPaise === normalizedObs.amountPaise;
+      const isAmountMatch = payableOf(currentSession) === normalizedObs.amountPaise;
 
       // Invariant Check 3: Temporal Window (with 5-minute clock skew tolerance, strictly preventing hijacking of prior expired sessions)
       let isPriorExpiredSession = false;
@@ -443,7 +443,7 @@ export class AttributionEngine {
           normalizedObs.receivingAccountId,
           thirtyMinutesAgo
         );
-        isPriorExpiredSession = recentExpired.some(s => s.amountPaise === normalizedObs.amountPaise);
+        isPriorExpiredSession = recentExpired.some(s => payableOf(s) === normalizedObs.amountPaise);
       }
 
       const slotStart = currentSession.slotAcquiredAt
@@ -890,7 +890,7 @@ export class AttributionEngine {
     const recentSuccessSession = this.sessionRepo.db.queryOne(`
       SELECT * FROM payment_sessions
       WHERE receiving_account_id = ? AND status IN ('SUCCESS', 'OBSERVED_SUCCESS')
-        AND amount_paise = ? AND completed_at >= ?
+        AND COALESCE(charge_amount_paise, amount_paise) = ? AND completed_at >= ?
       ORDER BY completed_at DESC LIMIT 1
     `, [normalizedObs.receivingAccountId, Number(normalizedObs.amountPaise), sixtySecsAgo]);
 
@@ -1027,7 +1027,7 @@ export class AttributionEngine {
       thirtyMinutesAgo
     );
 
-    const lateMatches = recentExpired.filter(s => s.amountPaise === normalizedObs.amountPaise);
+    const lateMatches = recentExpired.filter(s => payableOf(s) === normalizedObs.amountPaise);
     if (lateMatches.length > 1) {
       return this.holdAmbiguous(savedObs, lateMatches, 'MULTIPLE_LATE_AMOUNT_MATCHES');
     }
@@ -1112,7 +1112,7 @@ export class AttributionEngine {
       // 1. Check live sessions with matching amount
       const liveRows = this.sessionRepo.db.query(`
         SELECT * FROM payment_sessions
-        WHERE receiving_account_id = ? AND status IN ('ACTIVE', 'PROCESSING') AND amount_paise = ?
+        WHERE receiving_account_id = ? AND status IN ('ACTIVE', 'PROCESSING') AND COALESCE(charge_amount_paise, amount_paise) = ?
       `, [receivingAccountId, Number(obs.amountPaise)]);
 
       if (liveRows.length > 1) {
@@ -1197,4 +1197,9 @@ export class AttributionEngine {
       results
     };
   }
+}
+
+/** The exact amount a session asked the customer to pay (order amount + unique paise suffix). */
+function payableOf(session) {
+  return session.chargeAmountPaise ?? session.amountPaise;
 }

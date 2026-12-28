@@ -621,7 +621,7 @@ export class PaymentVerificationPipeline {
           SELECT * FROM payment_sessions
           WHERE receiving_account_id = ?
             AND status IN ('ACTIVE', 'PROCESSING')
-            AND amount_paise = ?
+            AND COALESCE(charge_amount_paise, amount_paise) = ?
           ORDER BY created_at DESC
         `, [targetAccountId, Number(parsedData.amountPaise)]);
         if (liveAmountRows.length > 1) {
@@ -643,7 +643,7 @@ export class PaymentVerificationPipeline {
           SELECT ps.* FROM payment_sessions ps
           JOIN payment_receiving_accounts ra ON ps.receiving_account_id = ra.id
           WHERE ps.status IN ('ACTIVE', 'PROCESSING')
-            AND ps.amount_paise = ?
+            AND COALESCE(ps.charge_amount_paise, ps.amount_paise) = ?
             AND LOWER(ra.upi_id) = ?
           ORDER BY ps.created_at DESC
         `, [Number(parsedData.amountPaise), scopeByVpa]);
@@ -739,9 +739,10 @@ export class PaymentVerificationPipeline {
       }
     }
 
-    // 3. Amount Match Check
-    if (BigInt(session.amountPaise) !== BigInt(parsedData.amountPaise)) {
-      const expectedAmount = (Number(session.amountPaise) / 100).toFixed(2);
+    // 3. Amount Match Check (against the exact payable amount shown to the customer)
+    const payableAmountPaise = session.chargeAmountPaise ?? session.amountPaise;
+    if (BigInt(payableAmountPaise) !== BigInt(parsedData.amountPaise)) {
+      const expectedAmount = (Number(payableAmountPaise) / 100).toFixed(2);
       const gotAmount = (Number(parsedData.amountPaise) / 100).toFixed(2);
       stage4 = {
         stage: 4,

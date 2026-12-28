@@ -1,0 +1,15 @@
+{
+  "name": "shopify-bridge",
+  "version": "1.0.0",
+  "description": "YOUPI PG <-> Shopify bridge: hands pending manual-payment orders to the YOUPI checkout and marks them paid from signed gateway webhooks",
+  "type": "module",
+  "main": "./src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test src/__tests__/*.test.js"
+  },
+  "dependencies": {
+    "@youpi/common": "*",
+    "@youpi/merchant-sdk": "*"
+  }
+}

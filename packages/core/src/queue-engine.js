@@ -15,6 +15,9 @@ export class QueueEngine {
     this.activeDurationMs = options.activeDurationMs || 300000;
     // Verification window for a session that reached PROCESSING (PAYMENT_PROCESSING_WINDOW_MS).
     this.processingDurationMs = options.processingDurationMs || 30000;
+    // Live sessions allowed per receiving account (PAYMENT_MAX_CONCURRENT_SLOTS); each gets a
+    // distinct payable amount so bank alerts stay unambiguous. Default 1 = classic single slot.
+    this.maxConcurrentSlots = clampSlots(options.maxConcurrentSlots);
     this.sessionRepo = options.sessionRepo;
     this.accountRepo = options.accountRepo;
     this.eventEmitter = options.eventEmitter || { emit: () => {} };
@@ -29,7 +32,7 @@ export class QueueEngine {
    * @returns {{ status: string, queuePosition: number, expiresAt: Date | null }}
    */
   enqueueOrActivate(sessionId, receivingAccountId, activeDurationMs = this.activeDurationMs) {
-    const result = this.sessionRepo.acquireSlotAtomic(sessionId, receivingAccountId, activeDurationMs);
+    const result = this.sessionRepo.acquireSlotAtomic(sessionId, receivingAccountId, activeDurationMs, { maxConcurrent: this.maxConcurrentSlots });
 
     if (result.status === PaymentStatus.ACTIVE) {
       this.eventEmitter.emit('SESSION.ACTIVATED', {
@@ -69,16 +72,24 @@ export class QueueEngine {
   }
 
   /**
-   * Promotes the next queued session for a receiving account if the slot is free.
+   * Number of live (ACTIVE/PROCESSING) sessions on the account, stale ones expired in passing.
+   */
+  countLiveSessions(receivingAccountId) {
+    if (typeof this.sessionRepo.findLiveSessions === 'function') {
+      return this.sessionRepo.findLiveSessions(receivingAccountId).length;
+    }
+    return this.sessionRepo.findCurrentActiveOrProcessing(receivingAccountId) ? 1 : 0;
+  }
+
+  /**
+   * Promotes the next queued session for a receiving account if a slot is free.
    * @param {string} receivingAccountId
    * @param {number} [activeDurationMs] Defaults to the engine's configured payment window
-   * @returns {any | null} The newly activated session or null if queue is empty or slot is busy
+   * @returns {any | null} The newly activated session or null if queue is empty or all slots are busy
    */
   promoteNext(receivingAccountId, activeDurationMs = this.activeDurationMs) {
-    // Check if slot is currently occupied
-    const active = this.sessionRepo.findCurrentActiveOrProcessing(receivingAccountId);
-    if (active) {
-      return null; // Slot is still owned
+    if (this.countLiveSessions(receivingAccountId) >= this.maxConcurrentSlots) {
+      return null; // Every slot is still owned
     }
 
     const nextQueued = this.sessionRepo.getNextQueuedSession(receivingAccountId);
@@ -87,7 +98,7 @@ export class QueueEngine {
     }
 
     // Atomically activate the queued session
-    const res = this.sessionRepo.acquireSlotAtomic(nextQueued.id, receivingAccountId, activeDurationMs);
+    const res = this.sessionRepo.acquireSlotAtomic(nextQueued.id, receivingAccountId, activeDurationMs, { maxConcurrent: this.maxConcurrentSlots });
     if (res.status === PaymentStatus.ACTIVE) {
       // Re-index remaining queued sessions
       this.sessionRepo.reindexQueue(receivingAccountId);
@@ -123,6 +134,20 @@ export class QueueEngine {
   }
 
   /**
+   * Promotes queued sessions until every free slot is used or the queue is empty.
+   * @returns {any[]} The activated sessions in promotion order
+   */
+  promoteAll(receivingAccountId, activeDurationMs = this.activeDurationMs) {
+    const promoted = [];
+    for (let i = 0; i < this.maxConcurrentSlots; i++) {
+      const session = this.promoteNext(receivingAccountId, activeDurationMs);
+      if (!session) break;
+      promoted.push(session);
+    }
+    return promoted;
+  }
+
+  /**
    * Calculates estimated wait time in seconds for a queued session.
    * @param {string} receivingAccountId
    * @param {number} queuePosition
@@ -131,23 +156,32 @@ export class QueueEngine {
   calculateEstimatedWaitSeconds(receivingAccountId, queuePosition) {
     if (queuePosition <= 0) return 0;
 
+    // The soonest a slot can free up: the smallest remaining time among the live sessions.
+    const live = typeof this.sessionRepo.findLiveSessions === 'function'
+      ? this.sessionRepo.findLiveSessions(receivingAccountId)
+      : [this.sessionRepo.findCurrentActiveOrProcessing(receivingAccountId)].filter(Boolean);
+    const now = Date.now();
     let currentSlotRemaining = 0;
-    const currentActive = this.sessionRepo.findCurrentActiveOrProcessing(receivingAccountId);
-
-    if (currentActive) {
-      const now = Date.now();
-      if (currentActive.status === PaymentStatus.PROCESSING && currentActive.processingExpiresAt) {
-        currentSlotRemaining = Math.max(0, Math.ceil((currentActive.processingExpiresAt.getTime() - now) / 1000));
-      } else if (currentActive.status === PaymentStatus.ACTIVE && currentActive.expiresAt) {
-        currentSlotRemaining = Math.max(0, Math.ceil((currentActive.expiresAt.getTime() - now) / 1000));
-      }
+    if (live.length) {
+      currentSlotRemaining = Math.min(...live.map((s) => {
+        if (s.status === PaymentStatus.PROCESSING && s.processingExpiresAt) return Math.max(0, Math.ceil((s.processingExpiresAt.getTime() - now) / 1000));
+        if (s.status === PaymentStatus.ACTIVE && s.expiresAt) return Math.max(0, Math.ceil((s.expiresAt.getTime() - now) / 1000));
+        return 0;
+      }));
     }
 
     // Average per queued cycle: the configured active window plus the processing window.
     // Deriving it keeps the estimate correct when PAYMENT_ACTIVE_WINDOW_MS is changed.
+    // With N concurrent slots, N queued sessions are promoted per cycle.
     const CYCLE_DURATION_SECONDS = Math.round((this.activeDurationMs + this.processingDurationMs) / 1000);
-    const precedingQueuedWait = (queuePosition - 1) * CYCLE_DURATION_SECONDS;
+    const precedingCycles = Math.floor((queuePosition - 1) / this.maxConcurrentSlots);
 
-    return currentSlotRemaining + precedingQueuedWait;
+    return currentSlotRemaining + precedingCycles * CYCLE_DURATION_SECONDS;
   }
+}
+
+function clampSlots(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 1) return 1;
+  return Math.min(100, Math.floor(n));
 }

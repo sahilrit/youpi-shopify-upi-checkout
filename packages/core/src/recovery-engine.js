@@ -144,8 +144,10 @@ export class RecoveryEngine {
     // 5. Scan all receiving accounts: promote waiting queue if slot is now vacant
     const accounts = this.db.query(`SELECT id FROM payment_receiving_accounts WHERE is_active = 1`);
     for (const acc of accounts) {
-      const promoted = this.queueEngine.promoteNext(acc.id);
-      if (promoted) {
+      const promotedList = typeof this.queueEngine.promoteAll === 'function'
+        ? this.queueEngine.promoteAll(acc.id)
+        : [this.queueEngine.promoteNext(acc.id)].filter(Boolean);
+      for (const promoted of promotedList) {
         promotedCount++;
         this.timingEngine.startActiveTimer(promoted.id, promoted.expiresAt);
       }

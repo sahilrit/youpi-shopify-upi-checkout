@@ -301,14 +301,15 @@ describe('@youpi/db Unit & Integration Tests', () => {
       const { defaultMerchant } = runMigrations(legacyDb);
       const acct = new ReceivingAccountRepository(legacyDb).findActiveForMerchant(defaultMerchant.id);
 
-      // Simulate a pre-9C database by dropping idx_single_active_session
+      // Simulate a pre-upgrade database by dropping the live-slot uniqueness indexes
       legacyDb.exec("DROP INDEX IF EXISTS idx_single_active_session;");
       legacyDb.exec("DROP INDEX IF EXISTS idx_one_slot_per_receiving_account;");
+      legacyDb.exec("DROP INDEX IF EXISTS idx_unique_live_charge_amount;");
 
-      // Insert duplicate ACTIVE sessions on the same receiving account
+      // Insert duplicate ACTIVE sessions with the SAME payable amount on the same receiving account
       legacyDb.run(`
         INSERT INTO payment_sessions (id, merchant_id, receiving_account_id, order_id, amount_paise, status)
-        VALUES ('s1', ?, ?, 'ord1', 1000, 'ACTIVE')
+        VALUES ('s1', ?, ?, 'ord1', 2000, 'ACTIVE')
       `, [defaultMerchant.id, acct.id]);
       legacyDb.run(`
         INSERT INTO payment_sessions (id, merchant_id, receiving_account_id, order_id, amount_paise, status)
@@ -318,7 +319,7 @@ describe('@youpi/db Unit & Integration Tests', () => {
       // Running migrations must throw explicit preflight error
       assert.throws(() => {
         runMigrations(legacyDb);
-      }, /Cannot apply idx_single_active_session: Detected 1 receiving account\(s\) with multiple active\/processing sessions/);
+      }, /Cannot apply idx_single_active_session: Detected 1 receiving account\(s\) with multiple active\/processing sessions sharing a payable amount/);
 
       // Resolve the conflict by marking one as EXPIRED
       legacyDb.run("UPDATE payment_sessions SET status = 'EXPIRED' WHERE id = 's1'");
@@ -328,13 +329,20 @@ describe('@youpi/db Unit & Integration Tests', () => {
         runMigrations(legacyDb);
       });
 
-      // Verify the index is active: attempting to insert another ACTIVE session for acct.id throws UNIQUE constraint
+      // Verify the index is active: another ACTIVE session with the same payable amount throws UNIQUE constraint
       assert.throws(() => {
         legacyDb.run(`
           INSERT INTO payment_sessions (id, merchant_id, receiving_account_id, order_id, amount_paise, status)
-          VALUES ('s3', ?, ?, 'ord3', 3000, 'ACTIVE')
+          VALUES ('s3', ?, ?, 'ord3', 2000, 'ACTIVE')
         `, [defaultMerchant.id, acct.id]);
       }, /UNIQUE constraint failed/);
+      // ...while a distinct payable amount is accepted (concurrency is bounded by the engine, not the index)
+      assert.doesNotThrow(() => {
+        legacyDb.run(`
+          INSERT INTO payment_sessions (id, merchant_id, receiving_account_id, order_id, amount_paise, charge_amount_paise, status)
+          VALUES ('s4', ?, ?, 'ord4', 2000, 2001, 'ACTIVE')
+        `, [defaultMerchant.id, acct.id]);
+      });
 
       legacyDb.close();
     });

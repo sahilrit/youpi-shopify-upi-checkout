@@ -7,7 +7,11 @@ export class PaymentSessionRepository {
    */
   constructor(db) {
     this.db = db;
+    // How many sessions may be live (ACTIVE/PROCESSING) on one receiving account at a time.
+    // Each live session gets a distinct payable amount (amount + 0..99 paise), so 100 is the ceiling.
+    this.maxConcurrentSlots = 1;
   }
+
 
   create(data) {
     const id = data.id || crypto.randomUUID();
@@ -83,124 +87,114 @@ export class PaymentSessionRepository {
 
   /**
    * Atomic slot acquisition transaction for UPI payments.
-   * Invariant: Only ONE active or processing session per receiving account.
-   * If slot is free, session transitions to ACTIVE with 5:00 window.
-   * If slot is occupied, session transitions to QUEUED with sequence position.
+   * Invariant: every live (ACTIVE or PROCESSING) session on a receiving account has a distinct
+   * payable amount, and at most `maxConcurrentSlots` sessions are live at once.
+   * If a slot is free, the session becomes ACTIVE with a unique charge amount and the payment window.
+   * If all slots are taken (or no distinct amount is available), the session is QUEUED in sequence.
+   * @param {string} sessionId
+   * @param {string} receivingAccountId
+   * @param {number} [durationMs]
+   * @param {{ maxConcurrent?: number }} [options]
    */
-  acquireSlotAtomic(sessionId, receivingAccountId, durationMs = 300000) {
+  acquireSlotAtomic(sessionId, receivingAccountId, durationMs = 300000, options = {}) {
     if (!receivingAccountId) {
       throw new Error('receivingAccountId is mandatory for acquiring an active payment slot');
     }
+    const maxConcurrent = clampConcurrency(options.maxConcurrent ?? this.maxConcurrentSlots);
 
     const runAcquisition = () => {
       return this.db.transaction(() => {
       const now = new Date();
       const nowIso = now.toISOString();
 
-      // Check for current active or processing session on this receiving account
-      let activeRow = this.db.queryOne(`
-        SELECT id, status, expires_at, processing_expires_at
-        FROM payment_sessions
-        WHERE receiving_account_id = ? AND status IN (?, ?)
-        LIMIT 1
-      `, [receivingAccountId, PaymentStatus.ACTIVE, PaymentStatus.PROCESSING]);
+      // Live sessions on this receiving account; stale ones are expired/failed in passing.
+      let liveRows = this.sweepStaleLiveRows(receivingAccountId, now);
 
-      if (activeRow) {
-        const isStale = (activeRow.status === PaymentStatus.ACTIVE && activeRow.expires_at && new Date(activeRow.expires_at) <= now) ||
-          (activeRow.status === PaymentStatus.PROCESSING && activeRow.processing_expires_at && new Date(activeRow.processing_expires_at) <= now);
-        if (isStale) {
-          const terminalStatus = activeRow.status === PaymentStatus.PROCESSING ? PaymentStatus.FAILED : PaymentStatus.EXPIRED;
-          if (!isValidTransition(activeRow.status, terminalStatus)) {
-            throw new Error(`Illegal payment state transition: cannot move from '${activeRow.status}' to '${terminalStatus}'.`);
-          }
-          this.db.execute(`
-            UPDATE payment_sessions
-            SET status = ?, completed_at = ?, updated_at = ?
-            WHERE id = ?
-          `, [terminalStatus, nowIso, nowIso, activeRow.id]);
-          activeRow = null;
-        }
-      }
-
-      // CRITICAL GUARD: If activeRow is THIS session itself, it's ALREADY ACTIVE! Do not demote to QUEUED!
-      if (activeRow && activeRow.id === sessionId) {
+      // CRITICAL GUARD: If THIS session is already live, it owns a slot. Do not demote to QUEUED!
+      const own = liveRows.find(r => r.id === sessionId);
+      if (own) {
         return {
-          status: PaymentStatus.ACTIVE,
+          status: own.status,
           queuePosition: 0,
-          expiresAt: activeRow.expires_at ? new Date(activeRow.expires_at) : new Date(now.getTime() + durationMs)
+          expiresAt: own.expires_at ? new Date(own.expires_at) : new Date(now.getTime() + durationMs),
+          chargeAmountPaise: BigInt(own.charge_amount_paise ?? own.amount_paise)
         };
       }
 
-      if (!activeRow) {
-        // Slot is vacant! Grant ACTIVE slot.
-        // Enforce the transition graph: a terminal or PROCESSING session must never be
-        // revived to ACTIVE by a concurrent queue tick.
-        const currentStatus = this.findById(sessionId)?.status;
-        if (currentStatus && !isValidTransition(currentStatus, PaymentStatus.ACTIVE)) {
-          throw new Error(`Illegal payment state transition: cannot move from '${currentStatus}' to 'ACTIVE'.`);
+      const session = this.findById(sessionId);
+      if (!session) throw new Error('Session not found');
+
+      if (liveRows.length < maxConcurrent) {
+        // Capacity available. Enforce the transition graph: a terminal or PROCESSING session must
+        // never be revived to ACTIVE by a concurrent queue tick.
+        if (!isValidTransition(session.status, PaymentStatus.ACTIVE)) {
+          throw new Error(`Illegal payment state transition: cannot move from '${session.status}' to 'ACTIVE'.`);
         }
 
-        const expiresAt = new Date(now.getTime() + durationMs).toISOString();
+        const chargeAmountPaise = this.allocateChargeAmount(receivingAccountId, session.amountPaise, liveRows, now, {
+          excludeSessionId: sessionId,
+          // With a single slot the amount is always exact (classic behaviour). With concurrent slots,
+          // also steer clear of amounts used by attempts that ended in the last 30 minutes.
+          avoidRecent: maxConcurrent > 1
+        });
+        if (chargeAmountPaise !== null) {
+          const expiresAt = new Date(now.getTime() + durationMs).toISOString();
+          try {
+            this.db.execute(`
+              UPDATE payment_sessions
+              SET status = ?, charge_amount_paise = ?, slot_acquired_at = ?, expires_at = ?, queue_position = 0, updated_at = ?
+              WHERE id = ?
+            `, [PaymentStatus.ACTIVE, Number(chargeAmountPaise), nowIso, expiresAt, nowIso, sessionId]);
 
-        try {
-          this.db.execute(`
-            UPDATE payment_sessions
-            SET status = ?, slot_acquired_at = ?, expires_at = ?, queue_position = 0, updated_at = ?
-            WHERE id = ?
-          `, [PaymentStatus.ACTIVE, nowIso, expiresAt, nowIso, sessionId]);
+            // Mark receiving account as busy (most recently activated session is recorded)
+            this.db.execute(`
+              UPDATE payment_receiving_accounts
+              SET is_slot_busy = 1, current_active_session_id = ?, updated_at = ?
+              WHERE id = ?
+            `, [sessionId, nowIso, receivingAccountId]);
 
-          // Mark receiving account as busy
-          this.db.execute(`
-            UPDATE payment_receiving_accounts
-            SET is_slot_busy = 1, current_active_session_id = ?, updated_at = ?
-            WHERE id = ?
-          `, [sessionId, nowIso, receivingAccountId]);
-
-          return {
-            status: PaymentStatus.ACTIVE,
-            queuePosition: 0,
-            expiresAt: new Date(expiresAt)
-          };
-        } catch (slotErr) {
-          if (slotErr.message && (slotErr.message.includes('idx_one_slot_per_receiving_account') || slotErr.message.includes('idx_single_active_session') || slotErr.message.includes('UNIQUE constraint failed'))) {
-            activeRow = this.db.queryOne(`
-              SELECT id, status, expires_at FROM payment_sessions
-              WHERE receiving_account_id = ? AND status IN (?, ?) LIMIT 1
-            `, [receivingAccountId, PaymentStatus.ACTIVE, PaymentStatus.PROCESSING]);
-          } else {
-            throw slotErr;
+            return {
+              status: PaymentStatus.ACTIVE,
+              queuePosition: 0,
+              expiresAt: new Date(expiresAt),
+              chargeAmountPaise
+            };
+          } catch (slotErr) {
+            if (!(slotErr.message && (slotErr.message.includes('idx_unique_live_charge_amount') || slotErr.message.includes('idx_one_slot_per_receiving_account') || slotErr.message.includes('idx_single_active_session') || slotErr.message.includes('UNIQUE constraint failed')))) {
+              throw slotErr;
+            }
+            // A concurrent writer took the amount first: fall through to queueing.
           }
         }
-      } else {
-        // Slot is busy! Place in QUEUED
-        const existingSession = this.findById(sessionId);
-        let queuePosition = existingSession?.queuePosition;
-        if (!queuePosition || queuePosition <= 0) {
-          const posRow = this.db.queryOne(`
-            SELECT COALESCE(MAX(queue_position), 0) + 1 AS next_pos
-            FROM payment_sessions
-            WHERE receiving_account_id = ? AND status = ?
-          `, [receivingAccountId, PaymentStatus.QUEUED]);
-
-          queuePosition = posRow ? posRow.next_pos : 1;
-        }
-
-        if (existingSession && existingSession.status !== PaymentStatus.QUEUED && !isValidTransition(existingSession.status, PaymentStatus.QUEUED)) {
-          throw new Error(`Illegal payment state transition: cannot move from '${existingSession.status}' to 'QUEUED'.`);
-        }
-
-        this.db.execute(`
-          UPDATE payment_sessions
-          SET status = ?, queue_position = ?, updated_at = ?
-          WHERE id = ?
-        `, [PaymentStatus.QUEUED, queuePosition, nowIso, sessionId]);
-
-        return {
-          status: PaymentStatus.QUEUED,
-          queuePosition,
-          expiresAt: null
-        };
       }
+
+      // No slot (or no distinct payable amount) available: place in QUEUED
+      let queuePosition = session.queuePosition;
+      if (!queuePosition || queuePosition <= 0) {
+        const posRow = this.db.queryOne(`
+          SELECT COALESCE(MAX(queue_position), 0) + 1 AS next_pos
+          FROM payment_sessions
+          WHERE receiving_account_id = ? AND status = ?
+        `, [receivingAccountId, PaymentStatus.QUEUED]);
+        queuePosition = posRow ? posRow.next_pos : 1;
+      }
+
+      if (session.status !== PaymentStatus.QUEUED && !isValidTransition(session.status, PaymentStatus.QUEUED)) {
+        throw new Error(`Illegal payment state transition: cannot move from '${session.status}' to 'QUEUED'.`);
+      }
+
+      this.db.execute(`
+        UPDATE payment_sessions
+        SET status = ?, queue_position = ?, updated_at = ?
+        WHERE id = ?
+      `, [PaymentStatus.QUEUED, queuePosition, nowIso, sessionId]);
+
+      return {
+        status: PaymentStatus.QUEUED,
+        queuePosition,
+        expiresAt: null,
+        chargeAmountPaise: null
+      };
     }, { mode: 'IMMEDIATE' });
   };
 
@@ -208,6 +202,105 @@ export class PaymentSessionRepository {
     ? this.db.withRetry(runAcquisition)
     : runAcquisition();
 }
+
+  /**
+   * Returns the raw live (ACTIVE/PROCESSING) rows of a receiving account after expiring stale ones.
+   * Must run inside the caller's transaction.
+   */
+  sweepStaleLiveRows(receivingAccountId, now = new Date()) {
+    const nowIso = now.toISOString();
+    const rows = this.db.query(`
+      SELECT id, status, amount_paise, charge_amount_paise, expires_at, processing_expires_at
+      FROM payment_sessions
+      WHERE receiving_account_id = ? AND status IN (?, ?)
+      ORDER BY slot_acquired_at ASC, created_at ASC, rowid ASC
+    `, [receivingAccountId, PaymentStatus.ACTIVE, PaymentStatus.PROCESSING]);
+    const live = [];
+    for (const row of rows) {
+      const isStale = (row.status === PaymentStatus.ACTIVE && row.expires_at && new Date(row.expires_at) <= now) ||
+        (row.status === PaymentStatus.PROCESSING && row.processing_expires_at && new Date(row.processing_expires_at) <= now);
+      if (!isStale) { live.push(row); continue; }
+      const terminalStatus = row.status === PaymentStatus.PROCESSING ? PaymentStatus.FAILED : PaymentStatus.EXPIRED;
+      if (!isValidTransition(row.status, terminalStatus)) {
+        throw new Error(`Illegal payment state transition: cannot move from '${row.status}' to '${terminalStatus}'.`);
+      }
+      this.db.execute(`
+        UPDATE payment_sessions SET status = ?, completed_at = ?, updated_at = ? WHERE id = ?
+      `, [terminalStatus, nowIso, nowIso, row.id]);
+    }
+    return live;
+  }
+
+  /**
+   * Picks the payable amount for a session about to go live: the order amount plus the smallest
+   * 0..99 paise suffix that no live session on the account uses. Suffixes used by sessions that
+   * ended in the last 30 minutes are avoided when possible, so a late bank alert for an abandoned
+   * attempt cannot look identical to a new one. Returns null when all 100 suffixes are live.
+   * @returns {bigint | null}
+   */
+  allocateChargeAmount(receivingAccountId, amountPaise, liveRows, now = new Date(), options = {}) {
+    const base = BigInt(amountPaise);
+    const liveAmounts = new Set(liveRows.map(r => BigInt(r.charge_amount_paise ?? r.amount_paise).toString()));
+    let recentAmounts = new Set();
+    if (options.avoidRecent) {
+      const since = new Date(now.getTime() - 30 * 60 * 1000).toISOString();
+      const recentRows = this.db.query(`
+        SELECT COALESCE(charge_amount_paise, amount_paise) AS payable
+        FROM payment_sessions
+        WHERE receiving_account_id = ?
+          AND status IN (?, ?, ?, ?, ?, ?, ?)
+          AND updated_at >= ?
+          AND id <> ?
+      `, [receivingAccountId, PaymentStatus.EXPIRED, PaymentStatus.FAILED, PaymentStatus.CANCELLED,
+        PaymentStatus.SUCCESS, PaymentStatus.OBSERVED_SUCCESS, PaymentStatus.RECONCILED, PaymentStatus.MANUAL_REVIEW,
+        since, options.excludeSessionId || '']);
+      recentAmounts = new Set(recentRows.map(r => BigInt(r.payable).toString()));
+    }
+    let fallback = null;
+    for (let suffix = 0n; suffix < 100n; suffix++) {
+      const candidate = base + suffix;
+      const key = candidate.toString();
+      if (liveAmounts.has(key)) continue;
+      if (!recentAmounts.has(key)) return candidate;
+      if (fallback === null) fallback = candidate;
+    }
+    return fallback;
+  }
+
+  /**
+   * Live (ACTIVE/PROCESSING) sessions on a receiving account, stale ones expired in passing.
+   * @returns {any[]}
+   */
+  findLiveSessions(receivingAccountId) {
+    const rows = this.db.transaction(() => this.sweepStaleLiveRows(receivingAccountId), { mode: 'IMMEDIATE' });
+    if (!rows.length) return [];
+    const ids = rows.map(r => r.id);
+    const full = this.db.query(`
+      SELECT * FROM payment_sessions WHERE id IN (${ids.map(() => '?').join(',')})
+      ORDER BY slot_acquired_at ASC, created_at ASC, rowid ASC
+    `, ids);
+    return full.map(r => this.mapRow(r));
+  }
+
+  /**
+   * Recomputes the receiving account's busy flags from the live sessions: busy while at least one
+   * session is live, pointing at the most recently activated one.
+   */
+  refreshAccountSlotFlags(receivingAccountId) {
+    if (!receivingAccountId) return;
+    const now = new Date().toISOString();
+    const row = this.db.queryOne(`
+      SELECT id FROM payment_sessions
+      WHERE receiving_account_id = ? AND status IN (?, ?)
+      ORDER BY slot_acquired_at DESC, created_at DESC
+      LIMIT 1
+    `, [receivingAccountId, PaymentStatus.ACTIVE, PaymentStatus.PROCESSING]);
+    this.db.execute(`
+      UPDATE payment_receiving_accounts
+      SET is_slot_busy = ?, current_active_session_id = ?, updated_at = ?
+      WHERE id = ?
+    `, [row ? 1 : 0, row ? row.id : null, now, receivingAccountId]);
+  }
 
   /**
    * Transitions an ACTIVE session to PROCESSING upon customer clicking Payment Done.
@@ -293,13 +386,9 @@ export class PaymentSessionRepository {
         WHERE id = ?
       `, [targetStatus, completedAtIso, attributedObsId, JSON.stringify(metadata), now, sessionId]);
 
-      // Release slot on receiving account if this session owned it
+      // Release this session's slot: the account stays busy while other sessions are live.
       if (session.receivingAccountId) {
-        this.db.execute(`
-          UPDATE payment_receiving_accounts
-          SET is_slot_busy = 0, current_active_session_id = NULL, updated_at = ?
-          WHERE id = ? AND (current_active_session_id = ? OR current_active_session_id IS NULL)
-        `, [now, session.receivingAccountId, sessionId]);
+        this.refreshAccountSlotFlags(session.receivingAccountId);
       }
 
       return this.findById(sessionId);
@@ -332,33 +421,36 @@ export class PaymentSessionRepository {
         throw new Error('Payment state changed; refresh and try again.');
       }
       if (session.receivingAccountId) {
-        this.db.execute(`
-          UPDATE payment_receiving_accounts
-          SET is_slot_busy = 0, current_active_session_id = NULL, updated_at = ?
-          WHERE id = ? AND current_active_session_id = ?
-        `, [now, session.receivingAccountId, sessionId]);
+        this.refreshAccountSlotFlags(session.receivingAccountId);
       }
       return updated;
     });
   }
 
+  /**
+   * The longest-running live session on a receiving account (or null). With concurrent slots this is
+   * only a representative; use findLiveSessions() when every live session matters.
+   */
   findCurrentActiveOrProcessing(receivingAccountId) {
-    const row = this.db.queryOne(`
+    const rows = this.db.query(`
       SELECT * FROM payment_sessions
       WHERE receiving_account_id = ? AND status IN (?, ?)
-      LIMIT 1
+      ORDER BY slot_acquired_at ASC, created_at ASC, rowid ASC
     `, [receivingAccountId, PaymentStatus.ACTIVE, PaymentStatus.PROCESSING]);
 
-    if (!row) return null;
     const now = new Date();
-    const isStale = (row.status === PaymentStatus.ACTIVE && row.expires_at && new Date(row.expires_at) <= now) ||
-      (row.status === PaymentStatus.PROCESSING && row.processing_expires_at && new Date(row.processing_expires_at) <= now);
-    if (isStale) {
-      const terminalStatus = row.status === PaymentStatus.PROCESSING ? PaymentStatus.FAILED : PaymentStatus.EXPIRED;
-      this.transitionToTerminal(row.id, terminalStatus);
-      return null;
+    let first = null;
+    for (const row of rows) {
+      const isStale = (row.status === PaymentStatus.ACTIVE && row.expires_at && new Date(row.expires_at) <= now) ||
+        (row.status === PaymentStatus.PROCESSING && row.processing_expires_at && new Date(row.processing_expires_at) <= now);
+      if (isStale) {
+        const terminalStatus = row.status === PaymentStatus.PROCESSING ? PaymentStatus.FAILED : PaymentStatus.EXPIRED;
+        this.transitionToTerminal(row.id, terminalStatus);
+        continue;
+      }
+      if (!first) first = row;
     }
-    return this.mapRow(row);
+    return first ? this.mapRow(first) : null;
   }
 
   findCurrentActiveOrProcessingForMerchant(merchantId) {
@@ -622,13 +714,9 @@ export class PaymentSessionRepository {
         sessionId
       ]);
 
-      // If this transition made it terminal SUCCESS, release slot on receiving account
+      // If this transition made it terminal SUCCESS, release this session's slot
       if (targetStatus === PaymentStatus.OBSERVED_SUCCESS && session.receivingAccountId) {
-        this.db.execute(`
-          UPDATE payment_receiving_accounts
-          SET is_slot_busy = 0, current_active_session_id = NULL, updated_at = ?
-          WHERE id = ? AND current_active_session_id = ?
-        `, [now, session.receivingAccountId, sessionId]);
+        this.refreshAccountSlotFlags(session.receivingAccountId);
       }
 
       const updated = this.findById(sessionId);
@@ -660,6 +748,9 @@ export class PaymentSessionRepository {
       orderId: row.order_id,
       attemptId: row.attempt_id || row.id,
       amountPaise: BigInt(row.amount_paise),
+      // Exact amount the customer pays (order amount + unique paise suffix while live).
+      chargeAmountPaise: BigInt(row.charge_amount_paise ?? row.amount_paise),
+      amountJitterPaise: Number(BigInt(row.charge_amount_paise ?? row.amount_paise) - BigInt(row.amount_paise)),
       currency: row.currency,
       method: row.method,
       status: row.status,
@@ -688,3 +779,9 @@ export class PaymentSessionRepository {
   }
 }
 
+/** Clamps the concurrency setting to the 1..100 range the paise suffix can identify. */
+export function clampConcurrency(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 1) return 1;
+  return Math.min(100, Math.floor(n));
+}

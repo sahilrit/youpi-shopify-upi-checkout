@@ -253,7 +253,7 @@ describe('Phase 9C: Observer Isolation & Concurrency Hardening Suite', () => {
   // --------------------------------------------------------------------------
   // Fix 3: Single-Active-Session DB Invariant (idx_single_active_session)
   // --------------------------------------------------------------------------
-  test('Fix 3.1: Database unique index idx_single_active_session rejects 2nd ACTIVE session on same account', () => {
+  test('Fix 3.1: Database unique index idx_unique_live_charge_amount rejects a 2nd ACTIVE session with the same payable amount', () => {
     // Clean up any sessions left by prior tests on this account
     db.run(`DELETE FROM payment_sessions WHERE receiving_account_id = ?`, [accountA.id]);
 
@@ -276,16 +276,35 @@ describe('Phase 9C: Observer Isolation & Concurrency Hardening Suite', () => {
         'violating-session-id',
         merchantA.id,
         accountA.id,
-        20000,
+        10000,
         'ORD_UNIQUE_2',
         PaymentStatus.ACTIVE,
         new Date().toISOString(),
         new Date(Date.now() + 300000).toISOString()
       ]);
-    }, /(UNIQUE constraint failed|idx_single_active_session)/);
+    }, /(UNIQUE constraint failed|idx_unique_live_charge_amount)/);
+
+    // A second live session with a DIFFERENT payable amount is allowed by the index: the engine
+    // (PAYMENT_MAX_CONCURRENT_SLOTS) decides how many to open, the index only forbids collisions.
+    assert.doesNotThrow(() => {
+      db.run(`
+        INSERT INTO payment_sessions (id, merchant_id, receiving_account_id, amount_paise, charge_amount_paise, order_id, status, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `, [
+        'distinct-amount-session-id',
+        merchantA.id,
+        accountA.id,
+        10000,
+        10001,
+        'ORD_UNIQUE_3',
+        PaymentStatus.ACTIVE,
+        new Date().toISOString(),
+        new Date(Date.now() + 300000).toISOString()
+      ]);
+    });
 
     // Clean up
-    db.run('DELETE FROM payment_sessions WHERE id = ?', [active1.id]);
+    db.run('DELETE FROM payment_sessions WHERE id IN (?, ?)', [active1.id, 'distinct-amount-session-id']);
   });
 
   test('Fix 3.2: Concurrent ACTIVE sessions on DIFFERENT receiving accounts are permitted', () => {

@@ -69,6 +69,18 @@
         { "type": "service", "service": "payment-api", "format": "url", "env": "PAYMENT_API_URL" }
       ]
     },
+    "shopify-bridge": {
+      "root": "apps/shopify-bridge",
+      "runtime": "node",
+      "entrypoint": "vercel-entrypoint.js",
+      "rewrites": [
+        { "source": "/shopify-bridge/:path(.*)", "destination": "/:path" },
+        { "source": "/shopify-bridge", "destination": "/" }
+      ],
+      "bindings": [
+        { "type": "service", "service": "payment-api", "format": "url", "env": "PAYMENT_API_URL" }
+      ]
+    },
     "sms-observer": {
       "root": "apps/sms-observer",
       "runtime": "node",
@@ -87,6 +99,8 @@
     { "source": "/admin", "destination": { "service": "merchant-admin" } },
     { "source": "/help/(.*)", "destination": { "service": "payment-help" } },
     { "source": "/help", "destination": { "service": "payment-help" } },
+    { "source": "/shopify-bridge/(.*)", "destination": { "service": "shopify-bridge" } },
+    { "source": "/shopify-bridge", "destination": { "service": "shopify-bridge" } },
     { "source": "/store/(.*)", "destination": { "service": "coin-wallet-store" } },
     { "source": "/store", "destination": { "service": "coin-wallet-store" } },
     { "source": "/internal/gmail/(.*)", "destination": { "service": "gmail-observer" } },

@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>UPI Intent Lab</title>
+<style>
+  :root { color-scheme: light; }
+  body { margin: 0; padding: 14px; font: 15px/1.45 -apple-system, system-ui, Segoe UI, Roboto, sans-serif; color: #111; background: #f6f7f9; }
+  h1 { font-size: 20px; margin: 0 0 6px; }
+  h2 { font-size: 16px; margin: 0 0 8px; }
+  .intro, .hint { color: #555; font-size: 13px; margin: 0 0 10px; }
+  form.inputs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 12px; margin-bottom: 14px; }
+  form.inputs label { font-size: 12px; color: #444; display: flex; flex-direction: column; gap: 3px; }
+  form.inputs input { font-size: 15px; padding: 8px 10px; border: 1px solid #cfd5dd; border-radius: 8px; }
+  form.inputs button { grid-column: 1 / -1; padding: 10px; border: 0; border-radius: 10px; background: #111; color: #fff; font-weight: 700; }
+  .device { background: #fff8e1; border: 1px solid #ffe08a; border-radius: 10px; padding: 8px 10px; font-size: 13px; margin-bottom: 14px; }
+  section.set { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 12px; margin-bottom: 14px; }
+  .setbody figure { margin: 0 0 10px; text-align: center; }
+  .setbody figcaption { font-size: 12px; color: #666; }
+  table { width: 100%; border-collapse: collapse; }
+  tr { border-top: 1px solid #eef0f3; }
+  tr.dim { opacity: .45; }
+  td { padding: 8px 4px; vertical-align: top; }
+  td.plat { width: 70px; }
+  .badge { display: inline-block; font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 999px; background: #e5e7eb; color: #333; }
+  .badge.ios { background: #e0f2fe; color: #075985; } .badge.android { background: #dcfce7; color: #166534; } .badge.both { background: #ede9fe; color: #5b21b6; }
+  .label { font-weight: 600; font-size: 14px; }
+  code.uri { display: block; font-size: 11px; word-break: break-all; color: #374151; background: #f3f4f6; border-radius: 6px; padding: 4px 6px; margin-top: 4px; max-height: 70px; overflow: auto; }
+  td.act { white-space: nowrap; width: 90px; }
+  a.tap { display: block; text-align: center; padding: 9px 10px; border-radius: 9px; background: #2563eb; color: #fff; font-weight: 700; text-decoration: none; margin-bottom: 6px; }
+  button.copy { width: 100%; padding: 6px; border: 1px solid #cfd5dd; border-radius: 8px; background: #fff; font-size: 12px; }
+  td.res { width: 150px; }
+  select.result, input.note { width: 100%; font-size: 12px; padding: 6px; border: 1px solid #cfd5dd; border-radius: 8px; margin-bottom: 4px; box-sizing: border-box; }
+  select.result.worked { background: #dcfce7; } select.result.refused { background: #fee2e2; }
+  .gpay { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 12px; margin-bottom: 14px; }
+  .gpay button { padding: 10px 14px; border: 0; border-radius: 10px; background: #1a73e8; color: #fff; font-weight: 700; }
+  pre.out { font-size: 11px; background: #f3f4f6; padding: 8px; border-radius: 8px; white-space: pre-wrap; word-break: break-all; }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+  .toolbar button { padding: 9px 12px; border: 1px solid #cfd5dd; border-radius: 10px; background: #fff; font-weight: 600; }
+  textarea.export { width: 100%; height: 120px; font-size: 11px; box-sizing: border-box; }
+  @media (max-width: 480px) { td.plat { display: none; } .label::before { content: attr(data-plat) " · "; } }
+</style>
+</head>
+<body>
+<h1>UPI Intent Lab <span style="font-size:12px;background:#111;color:#fff;border-radius:999px;padding:2px 8px;vertical-align:middle">round 3 · scanner links</span></h1>
+<p class="intro">Each row is one way of opening a UPI app with ₹{{AMOUNT}} to <strong>{{VPA}}</strong> prefilled. Tap, watch what the app does, come back and record the result. Rows for the other platform are dimmed.</p>
+<div class="device" id="device">Detecting device…</div>
+
+<form class="inputs" method="get" action="/">
+  <label>Payee UPI ID<input name="vpa" value="{{VPA}}" required autocapitalize="off" autocorrect="off"></label>
+  <label>Payee name<input name="name" value="{{NAME}}"></label>
+  <label>Amount (₹)<input name="amount" value="{{AMOUNT}}" inputmode="decimal"></label>
+  <label>Merchant code (mc, optional)<input name="mc" value="{{MC}}" inputmode="numeric" maxlength="4" placeholder="leave blank for personal ID"></label>
+  <label>Reference (tn / tr)<input name="tr" value="{{TR}}"></label>
+  <button type="submit">Rebuild links</button>
+</form>
+
+<div class="toolbar">
+  <button type="button" id="showAll">Show all platforms</button>
+  <button type="button" id="exportBtn">Export results</button>
+  <button type="button" id="clearBtn">Clear results</button>
+</div>
+<textarea class="export" id="exportBox" hidden readonly></textarea>
+<p class="hint" id="sync">Results you record are sent to the lab server automatically.</p>
+
+{{SECTIONS}}
+
+<section class="gpay">
+  <h2>Google Pay web API (PaymentRequest, Chrome on Android only)</h2>
+  <p class="hint">Google's official no-gateway integration. Expected with a personal UPI ID: "NotSupportedError" or a Google Pay refusal — recorded here for completeness.</p>
+  <button type="button" id="gpayBtn">Try Google Pay PaymentRequest</button>
+  <pre class="out" id="gpayOut">request = {{GPAY_REQUEST_JSON}}</pre>
+  <script type="application/json" id="gpayReq">{{GPAY_REQUEST_SCRIPT_JSON}}</script>
+</section>
+
+<script>
+(function () {
+  const ua = navigator.userAgent;
+  const isIOS = /iPhone|iPad|iPod/i.test(ua);
+  const isAndroid = /Android/i.test(ua);
+  const plat = isIOS ? 'ios' : (isAndroid ? 'android' : 'desktop');
+  document.getElementById('device').textContent = plat === 'desktop'
+    ? 'This looks like a desktop browser. Open this page on the phone (all rows shown).'
+    : (isIOS ? 'iPhone detected: Android-only rows are dimmed.' : 'Android detected: iPhone-only rows are dimmed.');
+  const KEY = 'intent-lab-results';
+  let results = {};
+  let storageError = null;
+  try { results = JSON.parse(localStorage.getItem(KEY) || '{}'); } catch (e) { storageError = String(e && e.message || e); }
+  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(results)); } catch (e) {} ; send(); };
+  let sendTimer = null;
+  function send() {
+    clearTimeout(sendTimer);
+    sendTimer = setTimeout(async () => {
+      const el = document.getElementById('sync');
+      try {
+        const r = await fetch('/results', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ device: ua, platform: plat, results, storageError, loadedAt: new Date().toISOString() }) });
+        el.textContent = r.ok ? ('Results sent to the lab server at ' + new Date().toLocaleTimeString()) : 'Could not send results (' + r.status + ')';
+      } catch (e) { el.textContent = 'Could not send results: ' + e.message; }
+    }, 400);
+  }
+
+  document.querySelectorAll('tr[data-row]').forEach((tr) => {
+    const rowPlat = tr.getAttribute('data-platform');
+    if (plat !== 'desktop' && rowPlat !== 'both' && rowPlat !== plat) tr.classList.add('dim');
+    const uri = tr.getAttribute('data-uri');
+    const sel = tr.querySelector('select.result');
+    const note = tr.querySelector('input.note');
+    const saved = results[uri];
+    if (saved) { sel.value = saved.result || ''; note.value = saved.note || ''; sel.className = 'result ' + sel.value; }
+    const update = () => { results[uri] = { row: tr.getAttribute('data-row'), platform: plat, result: sel.value, note: note.value, at: new Date().toISOString() }; sel.className = 'result ' + sel.value; save(); };
+    sel.addEventListener('change', update); note.addEventListener('input', update);
+    tr.querySelector('button.copy').addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(uri); tr.querySelector('button.copy').textContent = 'Copied'; setTimeout(() => { tr.querySelector('button.copy').textContent = 'Copy'; }, 1500); } catch (e) { prompt('Copy this link:', uri); }
+    });
+    tr.querySelector('a.tap').addEventListener('click', () => { results[uri] = Object.assign({}, results[uri], { row: tr.getAttribute('data-row'), platform: plat, tappedAt: new Date().toISOString() }); save(); });
+  });
+
+  send();
+  document.getElementById('showAll').onclick = () => document.querySelectorAll('tr.dim').forEach((tr) => tr.classList.remove('dim'));
+  document.getElementById('exportBtn').onclick = async () => {
+    const out = JSON.stringify({ device: ua, platform: plat, results }, null, 2);
+    const box = document.getElementById('exportBox'); box.hidden = false; box.value = out;
+    try { await navigator.clipboard.writeText(out); box.value = '(copied to clipboard)\n' + out; } catch (e) {}
+  };
+  document.getElementById('clearBtn').onclick = () => { if (confirm('Clear all recorded results on this device?')) { results = {}; save(); location.reload(); } };
+
+  document.getElementById('gpayBtn').onclick = async () => {
+    const out = document.getElementById('gpayOut');
+    const req = JSON.parse(document.getElementById('gpayReq').textContent);
+    if (!window.PaymentRequest) { out.textContent = 'PaymentRequest API not available in this browser.'; return; }
+    try {
+      const pr = new PaymentRequest([{ supportedMethods: req.methodName, data: req.data }], { total: req.total });
+      const can = pr.canMakePayment ? await pr.canMakePayment() : 'n/a';
+      out.textContent = 'canMakePayment = ' + can + '\nshowing sheet…';
+      const resp = await pr.show();
+      out.textContent = 'RESPONSE:\n' + JSON.stringify({ methodName: resp.methodName, details: resp.details }, null, 2);
+      await resp.complete('success');
+    } catch (e) {
+      out.textContent = 'ERROR: ' + (e && e.name) + ' — ' + (e && e.message);
+    }
+  };
+})();
+</script>
+</body>
+</html>

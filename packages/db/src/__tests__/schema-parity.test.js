@@ -75,7 +75,7 @@ describe('Database Schema Parity & Integrity (Postgres vs SQLite) (#13)', () => 
       'idx_payment_sessions_order',
       'idx_payment_sessions_device',
       'idx_single_active_session_per_order',
-      'idx_one_slot_per_receiving_account',
+      'idx_unique_live_charge_amount',
       'idx_payment_sessions_attributed_obs',
       'idx_observations_match',
       'idx_observations_bank_ref',

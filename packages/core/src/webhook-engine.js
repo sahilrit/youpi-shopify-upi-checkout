@@ -51,11 +51,18 @@ export class WebhookEngine {
       try { metadataVal = JSON.parse(metadataVal); } catch { metadataVal = {}; }
     }
 
+    // "Payment Done" was pressed on the checkout page (session reached PROCESSING). A FAILED/EXPIRED
+    // outcome with this set means the customer believes they paid and only the bank alert is missing.
+    const paymentDoneRaw = session.processingStartedAt || session.processing_started_at || null;
+    const paymentDoneAt = paymentDoneRaw ? (typeof paymentDoneRaw.toISOString === 'function' ? paymentDoneRaw.toISOString() : String(paymentDoneRaw)) : null;
+
     return {
       event: publicOutcome,
       deliveryId,
       timestamp: timestampNum,
       paymentId: session.id,
+      customerClaimedPaid: Boolean(paymentDoneAt),
+      paymentDoneAt,
       orderId: orderIdVal,
       attemptId: attemptIdVal,
       amount: toRupeesString(amountPaiseVal),

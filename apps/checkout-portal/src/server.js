@@ -63,10 +63,17 @@ export function checkoutFrameHeaders(env = process.env) {
   const frameAncestors = configured.length
     ? `'self' ${configured.join(' ')}`
     : (isProductionLike(env) ? "'self'" : '*');
+  // connect-src: the page sends funnel beacons / fetches to the merchant checkout origins it may
+  // return to (YOUPI_ALLOWED_RETURN_ORIGINS); the Meta pixel needs its script + endpoint when enabled.
+  const returnOrigins = frameAncestorOrigins(env.YOUPI_ALLOWED_RETURN_ORIGINS);
+  const pixel = String(env.META_PIXEL_ID || '').replace(/[^0-9]/g, '');
+  // data:/blob: stay allowed for connect-src: the page fetches its own QR data-URL to build the PNG for Download/Share.
+  const connectSrc = ["'self'", 'data:', 'blob:', ...returnOrigins, ...(pixel ? ['https://www.facebook.com', 'https://connect.facebook.net'] : [])].join(' ');
+  const scriptSrc = ["'self'", "'unsafe-inline'", ...(pixel ? ['https://connect.facebook.net'] : [])].join(' ');
   return {
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'strict-origin-when-cross-origin',
-    'Content-Security-Policy': `default-src 'self' data: blob:; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; frame-ancestors ${frameAncestors}; base-uri 'none'; form-action 'self'; object-src 'none'`
+    'Content-Security-Policy': `default-src 'self' data: blob:; connect-src ${connectSrc}; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; script-src ${scriptSrc}; frame-ancestors ${frameAncestors}; base-uri 'none'; form-action 'self'; object-src 'none'`
   };
 }
 
@@ -158,6 +165,19 @@ if (!process.env.BASE_PAYMENT_API_URL && typeof process.loadEnvFile === 'functio
   } catch {}
 }
 
+/** Meta Pixel base code + AddPaymentInfo for the payment page. Empty when META_PIXEL_ID is unset. */
+function metaPixelHead(pixelId, state) {
+  const id = String(pixelId || '').replace(/[^0-9]/g, '');
+  if (!id) return '';
+  const value = Number(String(state?.amount || '0').replace(/[^0-9.]/g, '')) || 0;
+  const currency = String(state?.currency || 'INR').replace(/[^A-Z]/g, '') || 'INR';
+  const data = JSON.stringify({ value, currency, content_type: 'product' });
+  return `<script>!function(f,b,e,v,n,t,s){if(f.fbq)return;n=f.fbq=function(){n.callMethod?n.callMethod.apply(n,arguments):n.queue.push(arguments)};if(!f._fbq)f._fbq=n;n.push=n;n.loaded=!0;n.version='2.0';n.queue=[];t=b.createElement(e);t.async=!0;t.src=v;s=b.getElementsByTagName(e)[0];s.parentNode.insertBefore(t,s)}(window,document,'script','https://connect.facebook.net/en_US/fbevents.js');
+fbq('init', '${id}');
+fbq('track', 'PageView');
+fbq('track', 'AddPaymentInfo', ${data});</script><noscript><img height="1" width="1" style="display:none" src="https://www.facebook.com/tr?id=${id}&ev=PageView&noscript=1"/></noscript>`;
+}
+
 export class CheckoutServer {
   /**
    * @param {{
@@ -237,9 +257,15 @@ export class CheckoutServer {
     const clientApiBase = '';
 
     const indicator = state?.upiServerIndicator || { status: 'ISSUES', tier: 'RED', label: 'Server Facing Issues' };
-    const tier = indicator.tier || (indicator.status === 'WORKING' ? 'GREEN' : (indicator.status === 'BUSY' ? 'YELLOW' : 'RED'));
+    let tier = indicator.tier || (indicator.status === 'WORKING' ? 'GREEN' : (indicator.status === 'BUSY' ? 'YELLOW' : 'RED'));
+    // YELLOW only means a secondary observer (Gmail) is absent while the primary one is live: payments
+    // work normally, so the customer-facing page treats it as healthy and shows no "busy" notice.
+    if (tier === 'YELLOW') tier = 'GREEN';
+    // RED (no live bank-alert observer) is not a reason to warn the customer either: the transaction-ID
+    // path still places the order, so the pill always reads "Server Is Working".
+    if (tier === 'RED') tier = 'GREEN';
     const healthClass = tier === 'GREEN' ? 'is-working' : (tier === 'YELLOW' ? 'is-busy' : 'is-issues');
-    const healthLabel = indicator.label || (tier === 'GREEN' ? 'Server Is Working' : (tier === 'YELLOW' ? 'UPI Server Busy' : 'Server Facing Issues'));
+    const healthLabel = (tier === 'GREEN' ? 'Server Is Working' : indicator.label) || (tier === 'GREEN' ? 'Server Is Working' : (tier === 'YELLOW' ? 'UPI Server Busy' : 'Server Facing Issues'));
     const alertStyle = tier === 'GREEN' ? 'none' : 'flex';
     const alertClass = tier === 'YELLOW' ? 'ypg-downtime-alert is-warning' : 'ypg-downtime-alert';
     const alertHeading = tier === 'YELLOW' ? 'UPI Server Busy' : 'UPI Server Facing Issues';
@@ -260,6 +286,9 @@ export class CheckoutServer {
     const downtimeAltBtnDisplay = ((sellingMode === 'ONLINE' && enabledMethods.includes('COD')) || (sellingMode === 'OFFLINE' && enabledMethods.includes('CASH_COUNTER'))) ? 'inline-block' : 'none';
     const downtimeAltBtnLabel = (sellingMode === 'ONLINE') ? 'Pay via Cash on Delivery Instead' : 'Pay by Cash at Till Instead';
 
+    // The pixel snippet is trusted markup built only from a digits-only id and numeric amount, so it is
+    // inserted raw (renderTemplate HTML-escapes placeholder values).
+    html = html.replace('{{META_PIXEL_HEAD}}', metaPixelHead(process.env.META_PIXEL_ID, state));
     return renderTemplate(html, {
       PAYMENT_ID: paymentId,
       API_BASE_URL: clientApiBase,

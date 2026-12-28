@@ -90,13 +90,28 @@ export function createPaymentApp(customDb = null, options = {}) {
   const activeDurationMs = parseWindowMs(process.env.PAYMENT_ACTIVE_WINDOW_MS, 300000, 'PAYMENT_ACTIVE_WINDOW_MS');
   const processingDurationMs = parseWindowMs(process.env.PAYMENT_PROCESSING_WINDOW_MS, 30000, 'PAYMENT_PROCESSING_WINDOW_MS');
 
+  // Live payments per receiving account. Each live session is given a distinct payable amount
+  // (order amount + 0..99 paise), so bank alerts stay attributable; 100 is therefore the ceiling.
+  const parseSlots = (raw) => {
+    if (raw === undefined || raw === null || String(raw).trim() === '') return 1;
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value < 1 || value > 100) {
+      console.warn(`[config] Ignoring invalid PAYMENT_MAX_CONCURRENT_SLOTS=${raw}; using 1.`);
+      return 1;
+    }
+    return value;
+  };
+  const maxConcurrentSlots = parseSlots(process.env.PAYMENT_MAX_CONCURRENT_SLOTS);
+  sessionRepo.maxConcurrentSlots = maxConcurrentSlots;
+
   const queueEngine = new QueueEngine({
     sessionRepo,
     accountRepo,
     eventEmitter,
     auditRepo,
     activeDurationMs,
-    processingDurationMs
+    processingDurationMs,
+    maxConcurrentSlots
   });
 
   const timingEngine = new TimingEngine({
@@ -157,8 +172,9 @@ export function createPaymentApp(customDb = null, options = {}) {
   // BULLETPROOF QUEUE PROMOTION HANDLER
   function handleSlotFreedAndPromote(receivingAccountId) {
     if (!receivingAccountId) return null;
-    const promoted = queueEngine.promoteNext(receivingAccountId);
-    if (promoted) {
+    // Fill every free slot, not just one: with concurrent slots several queued customers may go live.
+    const promotedList = queueEngine.promoteAll(receivingAccountId);
+    for (const promoted of promotedList) {
       if (promoted.expiresAt) {
         timingEngine.startActiveTimer(promoted.id, promoted.expiresAt);
       }
@@ -171,7 +187,7 @@ export function createPaymentApp(customDb = null, options = {}) {
         promotedId: promoted.id
       });
     }
-    return promoted;
+    return promotedList[0] || null;
   }
 
   eventEmitter.on('PAYMENT.OBSERVED_SUCCESS', (data) => {
@@ -333,13 +349,16 @@ export function createPaymentApp(customDb = null, options = {}) {
         handleSlotFreedAndPromote(row.receiving_account_id);
       }
 
-      // Scan for vacant receiving accounts that have waiting queued sessions
-      const vacantAccounts = db.query(`
-        SELECT id FROM payment_receiving_accounts
-        WHERE is_active = 1 AND (is_slot_busy = 0 OR current_active_session_id IS NULL)
+      // Scan receiving accounts that have waiting queued sessions; promoteAll only activates
+      // them when a slot is actually free.
+      const waitingAccounts = db.query(`
+        SELECT DISTINCT ps.receiving_account_id AS id
+        FROM payment_sessions ps
+        JOIN payment_receiving_accounts ra ON ra.id = ps.receiving_account_id
+        WHERE ps.status = 'QUEUED' AND ra.is_active = 1
       `);
 
-      for (const acc of vacantAccounts) {
+      for (const acc of waitingAccounts) {
         handleSlotFreedAndPromote(acc.id);
       }
     } catch {}

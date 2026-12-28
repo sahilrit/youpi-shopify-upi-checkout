@@ -31,7 +31,7 @@ function sourceHash(receivingAccountId, line) {
 }
 
 function sameAmount(session, amountPaise) {
-  return BigInt(session.amountPaise) === BigInt(amountPaise);
+  return BigInt(session.chargeAmountPaise ?? session.amountPaise) === BigInt(amountPaise);
 }
 
 /**
@@ -212,7 +212,7 @@ export class StatementReconciliation {
         ON po.attributed_payment_id = ps.id OR ps.attributed_observation_id = po.id
       WHERE ps.receiving_account_id = ?
         AND ps.status = 'RECONCILED'
-        AND ps.amount_paise = ?
+        AND COALESCE(ps.charge_amount_paise, ps.amount_paise) = ?
         AND po.bank_reference_number = ?
       LIMIT 1
     `, [receivingAccountId, line.amountPaise, line.utr]);
@@ -222,7 +222,7 @@ export class StatementReconciliation {
   findManualReviewByAmount(receivingAccountId, amountPaise) {
     const rows = this.db.query(`
       SELECT * FROM payment_sessions
-      WHERE receiving_account_id = ? AND status = 'MANUAL_REVIEW' AND amount_paise = ?
+      WHERE receiving_account_id = ? AND status = 'MANUAL_REVIEW' AND COALESCE(charge_amount_paise, amount_paise) = ?
     `, [receivingAccountId, amountPaise]);
     return rows.map(row => this.sessionRepo.mapRow(row));
   }

@@ -71,6 +71,17 @@ export class ProcessManager extends EventEmitter {
         pid: null
       },
       {
+        id: 'shopify-bridge',
+        name: 'Shopify Bridge (UPI manual-payment connector)',
+        script: path.join(rootDir, 'apps/shopify-bridge/src/index.js'),
+        port: Number(process.env.SHOPIFY_BRIDGE_PORT || 6200),
+        healthPath: '/health',
+        child: null,
+        status: 'STOPPED',
+        startTime: null,
+        pid: null
+      },
+      {
         id: 'coin-wallet-store',
         name: 'YOUPI Showcase Store (Demo)',
         script: path.join(rootDir, 'apps/coin-wallet-store/src/index.js'),
@@ -85,6 +96,25 @@ export class ProcessManager extends EventEmitter {
 
     this.logs = []; // Circular buffer of log entries
     this.maxLogs = 500;
+    // The ring buffer is lost on restart, so every line is also appended to a per-day file under
+    // logs/ (SERVICE_LOG_DIR), which is what post-incident funnel/relay analysis reads.
+    this.logDir = process.env.SERVICE_LOG_DIR || path.resolve(process.cwd(), 'logs');
+    this._logStream = null;
+    this._logStreamDay = '';
+  }
+
+  _fileLine(entry) {
+    try {
+      const day = entry.timestamp.slice(0, 10);
+      if (!this._logStream || this._logStreamDay !== day) {
+        if (this._logStream) this._logStream.end();
+        fs.mkdirSync(this.logDir, { recursive: true });
+        this._logStream = fs.createWriteStream(path.join(this.logDir, `services-${day}.log`), { flags: 'a' });
+        this._logStream.on('error', () => { this._logStream = null; });
+        this._logStreamDay = day;
+      }
+      this._logStream.write(`${entry.timestamp} ${entry.serviceId} ${entry.stream} ${entry.line}\n`);
+    } catch { /* file logging is best-effort */ }
   }
 
   appendLog(serviceId, stream, text) {
@@ -100,6 +130,7 @@ export class ProcessManager extends EventEmitter {
       if (this.logs.length > this.maxLogs) {
         this.logs.shift();
       }
+      this._fileLine(entry);
       this.emit('log', entry);
     }
   }

@@ -40,6 +40,15 @@ export function buildUpiUri(options) {
   if (txnId) {
     params.set('tn', txnId);
   }
+  // Merchant payee (opt-in): PSPs such as Paytm refuse a merchant VPA presented in a bare P2P
+  // intent and expect the merchant category code, currency and a transaction reference.
+  const mcc = String(options.merchantCode || '').trim();
+  if (mcc) {
+    if (!/^\d{4}$/.test(mcc)) throw new Error(`Invalid merchant category code: ${mcc}`);
+    params.set('mc', mcc);
+    if (txnId) params.set('tr', txnId.replace(/[^A-Za-z0-9._-]/g, '').slice(0, 35));
+    params.set('cu', String(options.currency || 'INR').toUpperCase());
+  }
 
   return `upi://pay?${params.toString()}`;
 }

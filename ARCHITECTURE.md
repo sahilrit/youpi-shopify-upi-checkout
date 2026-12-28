@@ -42,13 +42,14 @@ Payment attribution enforces a strict equality invariant:
 $$\text{expected\_amount} == \text{observed\_amount}$$
 The system never uses fuzzy matching, probabilistic scoring, or guesswork. A payment session transitions to `SUCCESS` if and only if an observed banking credit exactly matches the session's expected amount on the assigned receiving account.
 
-### Invariant 2 — Exclusive Single-Active-Slot FIFO Queue
+### Invariant 2 — Unique-Amount Live Slots with FIFO Overflow Queue
 
-Because standard P2P UPI transfers do not carry programmatic merchant transaction IDs in bank SMS alerts, multiple simultaneous transactions of identical amounts on the same VPA would cause attribution ambiguity.
+Because standard P2P UPI transfers do not carry programmatic merchant transaction IDs in bank SMS alerts, two simultaneous transactions of identical amounts on the same VPA would be indistinguishable.
 
-- **The Invariant:** Exactly **ONE** customer payment session can occupy an `ACTIVE` or `PROCESSING` state on a given receiving VPA at any instant.
-- **Concurrency Management:** Additional concurrent customers are serialized into a database-backed **FIFO Queue** (`QUEUED` state).
-- **Live Promotion:** As soon as the active session succeeds, fails, or expires, the queue arbiter atomically promotes customer #1 to `ACTIVE` and pushes real-time Server-Sent Events (SSE) to update the customer's browser.
+- **The Invariant:** Among the sessions that are `ACTIVE` or `PROCESSING` on a receiving VPA, every payable amount is unique (database index `idx_unique_live_charge_amount`). A live session's payable amount is the order amount plus a 0–99 paise suffix chosen at activation; the suffix is shown to the customer as "pay exactly ₹…".
+- **Capacity:** `PAYMENT_MAX_CONCURRENT_SLOTS` (default `1`, the classic single slot; max `100`) bounds how many sessions are live at once. Attribution still matches the exact payable amount, so Invariant 1 is unchanged.
+- **Concurrency Management:** Customers beyond the capacity are serialized into a database-backed **FIFO Queue** (`QUEUED` state).
+- **Live Promotion:** As soon as a live session succeeds, fails, or expires, the queue arbiter atomically promotes queued customers into every free slot and pushes real-time Server-Sent Events (SSE) to update their browsers.
 
 ### Invariant 3 — Server-Authoritative Decoupled Dual Timers
 

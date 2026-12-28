@@ -68,20 +68,27 @@ export function runMigrations(targetDb) {
   try { db.exec('ALTER TABLE payment_sessions ADD COLUMN manual_reviewed_by TEXT;'); } catch {}
   try { db.exec('ALTER TABLE payment_sessions ADD COLUMN manual_reviewed_at TEXT;'); } catch {}
   try { db.exec('ALTER TABLE payment_sessions ADD COLUMN manual_review_reason TEXT;'); } catch {}
+  // The schema's idx_unique_live_charge_amount references this column, so an existing database
+  // must gain it before the schema DDL runs; the retired one-slot index is dropped at the same time.
+  try { db.exec('ALTER TABLE payment_sessions ADD COLUMN charge_amount_paise INTEGER;'); } catch {}
+  try { db.exec('DROP INDEX IF EXISTS idx_one_slot_per_receiving_account;'); } catch {}
 
   // Phase 9C/9D: Preflight conflict check for existing databases prior to applying DDL / indexes
   try {
     const hasSessions = db.query ? db.queryOne("SELECT count(*) as count FROM sqlite_master WHERE type='table' AND name='payment_sessions'") : null;
     if (hasSessions && Number(hasSessions.count) > 0) {
+      // Live sessions on one account must not share a payable amount (see idx_unique_live_charge_amount).
+      const hasChargeColumn = db.query("PRAGMA table_info(payment_sessions)").some(c => c.name === 'charge_amount_paise');
+      const payable = hasChargeColumn ? 'COALESCE(charge_amount_paise, amount_paise)' : 'amount_paise';
       const conflicts = db.query(`
-        SELECT receiving_account_id, COUNT(*) as active_count
+        SELECT receiving_account_id, ${payable} AS payable_paise, COUNT(*) as active_count
         FROM payment_sessions
-        WHERE status IN ('ACTIVE', 'PROCESSING')
-        GROUP BY receiving_account_id
+        WHERE status IN ('ACTIVE', 'PROCESSING') AND receiving_account_id IS NOT NULL
+        GROUP BY receiving_account_id, ${payable}
         HAVING COUNT(*) > 1
       `);
       if (conflicts && conflicts.length > 0) {
-        throw new Error(`[migrate] Cannot apply idx_single_active_session: Detected ${conflicts.length} receiving account(s) with multiple active/processing sessions: ${JSON.stringify(conflicts)}`);
+        throw new Error(`[migrate] Cannot apply idx_single_active_session: Detected ${conflicts.length} receiving account(s) with multiple active/processing sessions sharing a payable amount: ${JSON.stringify(conflicts)}`);
       }
     }
   } catch (err) {
@@ -126,7 +133,12 @@ export function runMigrations(targetDb) {
   try { db.exec("ALTER TABLE payment_sessions ADD COLUMN verification_tag TEXT DEFAULT 'UNVERIFIED';"); } catch {}
   try { db.exec("ALTER TABLE payment_sessions ADD COLUMN attempt_id TEXT;"); } catch {}
   try { db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_single_active_session_per_order ON payment_sessions (merchant_id, order_id) WHERE status NOT IN ('FAILED', 'EXPIRED', 'CANCELLED');"); } catch {}
-  try { db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_one_slot_per_receiving_account ON payment_sessions (receiving_account_id) WHERE status IN ('ACTIVE', 'PROCESSING') AND receiving_account_id IS NOT NULL;"); } catch {}
+  try { db.exec("ALTER TABLE payment_sessions ADD COLUMN charge_amount_paise INTEGER;"); } catch {}
+  // Concurrency upgrade: the one-slot-per-account index is replaced by uniqueness of the payable
+  // amount among live sessions, which is what the SMS attribution actually relies on.
+  try { db.exec("DROP INDEX IF EXISTS idx_one_slot_per_receiving_account;"); } catch {}
+  try { db.exec("DROP INDEX IF EXISTS idx_single_active_session;"); } catch {}
+  try { db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_live_charge_amount ON payment_sessions (receiving_account_id, COALESCE(charge_amount_paise, amount_paise)) WHERE status IN ('ACTIVE', 'PROCESSING') AND receiving_account_id IS NOT NULL;"); } catch {}
   try { db.exec("CREATE INDEX IF NOT EXISTS idx_payment_sessions_order ON payment_sessions (merchant_id, order_id, created_at);"); } catch {}
   try { db.exec("CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_retry ON webhook_deliveries (is_successful, next_retry_at);"); } catch {}
   try { db.exec("ALTER TABLE payment_receiving_accounts ADD COLUMN is_merchant_enabled INTEGER NOT NULL DEFAULT 1;"); } catch {}

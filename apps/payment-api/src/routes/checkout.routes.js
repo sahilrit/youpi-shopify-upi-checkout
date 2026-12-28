@@ -468,8 +468,11 @@ export function registerCheckoutRoutes(server, ctx) {
         id: session.id,
         paymentId: session.id,
         orderId: session.orderId,
-        amount: toRupeesString(session.amountPaise),
-        amountPaise: session.amountPaise.toString(),
+        amount: toRupeesString(session.chargeAmountPaise ?? session.amountPaise),
+        amountPaise: (session.chargeAmountPaise ?? session.amountPaise).toString(),
+        orderAmount: toRupeesString(session.amountPaise),
+        orderAmountPaise: session.amountPaise.toString(),
+        amountJitterPaise: session.amountJitterPaise || 0,
         currency: session.currency,
         status: session.status,
         method: session.method,
@@ -536,9 +539,10 @@ export function registerCheckoutRoutes(server, ctx) {
         upiUri = buildUpiUri({
           payeeVpa,
           payeeName,
-          amountPaise: session.amountPaise,
+          amountPaise: session.chargeAmountPaise ?? session.amountPaise,
           transactionRef: session.orderId,
-          currency: session.currency || 'INR'
+          currency: session.currency || 'INR',
+          merchantCode: process.env.YOUPI_PAYEE_MCC || undefined
         });
       } catch {
         upiUri = null;
@@ -663,9 +667,10 @@ export function registerCheckoutRoutes(server, ctx) {
           upiUri = buildUpiUri({
             payeeVpa,
             payeeName,
-            amountPaise: session.amountPaise,
+            amountPaise: session.chargeAmountPaise ?? session.amountPaise,
             transactionRef: session.orderId,
-            currency: session.currency || 'INR'
+            currency: session.currency || 'INR',
+            merchantCode: process.env.YOUPI_PAYEE_MCC || undefined
           });
         } catch {}
       }
@@ -680,8 +685,13 @@ export function registerCheckoutRoutes(server, ctx) {
       paymentId: session.id,
       orderId: session.orderId,
       merchantName: merchant?.businessName || 'Merchant',
-      amount: toRupeesString(session.amountPaise),
-      amountPaise: session.amountPaise.toString(),
+      // `amount` is the exact figure the customer must pay (order amount + unique paise suffix
+      // while live); `orderAmount` is the merchant's order total.
+      amount: toRupeesString(session.chargeAmountPaise ?? session.amountPaise),
+      amountPaise: (session.chargeAmountPaise ?? session.amountPaise).toString(),
+      orderAmount: toRupeesString(session.amountPaise),
+      orderAmountPaise: session.amountPaise.toString(),
+      amountJitterPaise: session.amountJitterPaise || 0,
       currency: session.currency,
       status: session.status,
       reason: session.metadata?.cancelledReason || null,

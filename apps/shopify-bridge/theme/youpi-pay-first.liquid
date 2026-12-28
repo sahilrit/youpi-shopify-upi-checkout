@@ -1,0 +1,122 @@
+{%- comment -%}
+  YOUPI PG pay-first checkout. Installed by scripts/shopify-theme-install.js.
+  Reroutes every Checkout button to the bridge, which prices the cart through a
+  Shopify draft order, takes the UPI payment, and only then creates the order.
+{%- endcomment -%}
+<style>
+  shopify-accelerated-checkout, shopify-accelerated-checkout-cart, .shopify-payment-button,
+  .accelerated-checkout-block, [data-shopify="dynamic-checkout-cart"], [data-shopify="payment-button"] { display: none !important; }
+</style>
+{%- comment -%}youpi-pixel:start{%- endcomment -%}
+{%- assign youpi_pixel_id = "__META_PIXEL_ID__" -%}
+<!-- Meta Pixel (installed by YOUPI bridge) -->
+<script>
+!function(f,b,e,v,n,t,s){if(f.fbq)return;n=f.fbq=function(){n.callMethod?n.callMethod.apply(n,arguments):n.queue.push(arguments)};if(!f._fbq)f._fbq=n;n.push=n;n.loaded=!0;n.version='2.0';n.queue=[];t=b.createElement(e);t.async=!0;t.src=v;s=b.getElementsByTagName(e)[0];s.parentNode.insertBefore(t,s)}(window,document,'script','https://connect.facebook.net/en_US/fbevents.js');
+fbq('init', '{{ youpi_pixel_id }}');
+fbq('track', 'PageView');
+{%- if template.name == 'product' and product -%}
+fbq('track', 'ViewContent', { content_type: 'product', content_ids: ['{{ product.selected_or_first_available_variant.id }}'], content_name: {{ product.title | json }}, value: {{ product.selected_or_first_available_variant.price | divided_by: 100.0 }}, currency: {{ cart.currency.iso_code | json }} });
+{%- endif -%}
+window.__youpiPixel = { id: '{{ youpi_pixel_id }}', currency: {{ cart.currency.iso_code | json }} };
+</script>
+<noscript><img height="1" width="1" style="display:none" src="https://www.facebook.com/tr?id={{ youpi_pixel_id }}&ev=PageView&noscript=1" /></noscript>
+{%- comment -%}youpi-pixel:end{%- endcomment -%}
+<script>
+(function () {
+  var BRIDGE = "__BRIDGE_URL__";
+  function pixel(ev, data) { try { if (window.fbq && window.__youpiPixel) window.fbq('track', ev, data || {}); } catch (e) {} }
+  // AddToCart: any add-to-cart form submission on the store.
+  document.addEventListener('submit', function (ev) {
+    var form = ev.target;
+    if (!form || !form.action || form.action.indexOf('/cart/add') === -1) return;
+    var idEl = form.querySelector('input[name="id"], select[name="id"]'); var qtyEl = form.querySelector('input[name="quantity"]');
+    pixel('AddToCart', { content_type: 'product', content_ids: [idEl ? idEl.value : ''], num_items: qtyEl ? (parseInt(qtyEl.value, 10) || 1) : 1, currency: (window.__youpiPixel || {}).currency || 'INR' });
+  }, true);
+  if (!BRIDGE || BRIDGE.indexOf("http") !== 0) return;
+  var busy = false;
+  // The page can come back from the bridge via the back button (bfcache) with `busy` still set,
+  // which would leave every checkout button dead. Reset it on restore and as a timed safety net.
+  window.addEventListener('pageshow', function () { busy = false; });
+  var busyTimer = null;
+  function setBusy() { busy = true; clearTimeout(busyTimer); busyTimer = setTimeout(function () { busy = false; }, 10000); }
+  function isCheckoutControl(el) {
+    if (!el || !el.closest) return null;
+    return el.closest('button[name="checkout"], input[name="checkout"], a[href^="/checkout"], a[href*="/checkout?"], [data-youpi-checkout]');
+  }
+  function go(ev) {
+    ev.preventDefault(); ev.stopImmediatePropagation();
+    if (busy) return; setBusy();
+    fetch('/cart.js', { credentials: 'same-origin', headers: { 'Accept': 'application/json' } })
+      .then(function (r) { return r.json(); })
+      .then(function (cart) {
+        if (!cart || !cart.items || !cart.items.length) { busy = false; window.location.href = '/cart'; return; }
+        pixel('InitiateCheckout', { content_type: 'product', content_ids: cart.items.map(function (it) { return String(it.variant_id); }), num_items: cart.item_count, value: (cart.total_price || 0) / 100, currency: cart.currency || 'INR' });
+        var form = document.createElement('form');
+        form.method = 'POST'; form.action = BRIDGE + '/checkout/start'; form.style.display = 'none';
+        var add = function (n, v) { var i = document.createElement('input'); i.type = 'hidden'; i.name = n; i.value = v; form.appendChild(i); };
+        add('cart', JSON.stringify({ token: cart.token, currency: cart.currency, note: cart.note, items: cart.items.map(function (it) { return { variant_id: it.variant_id, quantity: it.quantity, properties: it.properties || null }; }) }));
+        add('return_to', window.location.origin + '/cart');
+        document.body.appendChild(form); form.submit();
+      })
+      .catch(function () { busy = false; window.location.href = '/cart'; });
+  }
+  // Direct checkout of the product being viewed: posts just that variant + quantity (does not touch the cart).
+  function buyNow(form) {
+    if (busy) return; setBusy();
+    var idEl = form.querySelector('input[name="id"], select[name="id"]');
+    var qtyEl = form.querySelector('input[name="quantity"]') || document.querySelector('input[name="quantity"]');
+    var variantId = idEl ? parseInt(idEl.value, 10) : NaN;
+    if (!variantId) { busy = false; return; }
+    var qty = qtyEl ? Math.max(1, parseInt(qtyEl.value, 10) || 1) : 1;
+    pixel('InitiateCheckout', { content_type: 'product', content_ids: [String(variantId)], num_items: qty, currency: (window.__youpiPixel || {}).currency || 'INR' });
+    var f = document.createElement('form');
+    f.method = 'POST'; f.action = BRIDGE + '/checkout/start'; f.style.display = 'none';
+    var add = function (n, v) { var i = document.createElement('input'); i.type = 'hidden'; i.name = n; i.value = v; f.appendChild(i); };
+    add('cart', JSON.stringify({ source: 'buy-now', items: [{ variant_id: variantId, quantity: qty }] }));
+    add('return_to', window.location.href);
+    document.body.appendChild(f); f.submit();
+  }
+  var THEME_BUYNOW = '[data-tl-buynow], [data-tl-mbuy], [data-sc-buynow], [data-buy-now], .buy-now, [name="buy_now"]';
+  function looksLikeBuyNow(el) {
+    return !!(el && el.closest && (el.closest(THEME_BUYNOW) || (el.closest('button, a') && /^\s*buy (it )?now\s*$/i.test(el.closest('button, a').textContent || ''))));
+  }
+  function productFormFor(el) {
+    return (el && el.closest && el.closest('form[action*="/cart/add"]')) || document.querySelector('form[action*="/cart/add"] input[name="id"], form[action*="/cart/add"] select[name="id"]')?.closest('form');
+  }
+  function injectBuyNow() {
+    var forms = document.querySelectorAll('form[action*="/cart/add"]');
+    for (var i = 0; i < forms.length; i++) {
+      var form = forms[i];
+      if (form.getAttribute('data-youpi-buynow') === '1') continue;
+      var addBtn = form.querySelector('button[name="add"], button[type="submit"], [type="submit"]');
+      if (!addBtn || !form.querySelector('input[name="id"], select[name="id"]')) continue;
+      form.setAttribute('data-youpi-buynow', '1');
+      // The theme already has a Buy now button: it is rerouted by the click handler below, no duplicate needed.
+      var existing = Array.prototype.slice.call(form.querySelectorAll('button, a')).some(looksLikeBuyNow) || document.querySelector(THEME_BUYNOW);
+      if (existing) continue;
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = addBtn.className;
+      btn.setAttribute('data-youpi-buynow-btn', '1');
+      btn.style.cssText = 'margin-top:10px;width:100%;background:#111;color:#fff;border-color:#111;';
+      btn.innerHTML = '<span>Buy now · Pay with UPI</span>';
+      btn.addEventListener('click', (function (frm) { return function (ev) { ev.preventDefault(); ev.stopPropagation(); buyNow(frm); }; })(form));
+      addBtn.insertAdjacentElement('afterend', btn);
+    }
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', injectBuyNow); else injectBuyNow();
+  new MutationObserver(function () { injectBuyNow(); }).observe(document.documentElement, { childList: true, subtree: true });
+
+  document.addEventListener('click', function (ev) {
+    if (looksLikeBuyNow(ev.target)) {
+      var form = productFormFor(ev.target);
+      if (form) { ev.preventDefault(); ev.stopImmediatePropagation(); buyNow(form); return; }
+    }
+    if (isCheckoutControl(ev.target)) go(ev);
+  }, true);
+  document.addEventListener('submit', function (ev) {
+    var s = ev.submitter;
+    if ((s && s.name === 'checkout') || (ev.target && ev.target.action && /\/checkout(\?|$)/.test(ev.target.action))) go(ev);
+  }, true);
+})();
+</script>

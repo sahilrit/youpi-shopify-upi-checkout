@@ -124,6 +124,16 @@ describe('@youpi/common Unit Tests', () => {
       assert.deepEqual([...parsed.searchParams.keys()], ['pa', 'pn', 'am', 'tn']);
     });
 
+    test('adds mc, tr and cu only when a merchant category code is supplied (merchant payee opt-in)', () => {
+      const uri = buildUpiUri({ payeeVpa: 'paytm.s32pj28@pty', payeeName: 'ThinkLayers', amountPaise: 100n, transactionRef: 'shopify-draft-123', currency: 'INR', merchantCode: '5499' });
+      const parsed = new URL(uri);
+      assert.equal(parsed.searchParams.get('mc'), '5499');
+      assert.equal(parsed.searchParams.get('cu'), 'INR');
+      assert.equal(parsed.searchParams.get('tr'), 'shopify-draft-123');
+      assert.equal(parsed.searchParams.get('tn'), 'shopify-draft-123');
+      assert.throws(() => buildUpiUri({ payeeVpa: 'shop@upi', payeeName: 'x', amountPaise: 100n, merchantCode: '12' }), /merchant category code/);
+    });
+
     test('strictly excludes cu, tr and all extra parameters even when currency option is passed', () => {
       const uri = buildUpiUri({
         payeeVpa: '9876543210@axl',

@@ -81,6 +81,15 @@ See **YOUPI PG V2** live in action across Desktop and Mobile checkout flows:
 
 ---
 
+## Using this fork for a Shopify store (pay-first UPI checkout)
+
+This fork adds `apps/shopify-bridge`: a one-page Shopify checkout that takes the UPI payment first,
+creates the order only after payment (or a typed UPI transaction ID), confirms from bank SMS via an
+Android observer or an iPhone Shortcut relay, supports several customers paying at once, and
+includes deploy scripts for a VPS behind Cloudflare Tunnel. **Start with
+[`docs/NEW_STORE_SETUP.md`](docs/NEW_STORE_SETUP.md)** — it has the prerequisites, every env value,
+the Shopify and gateway steps, and a prompt you can hand to Claude Code to do the setup with you.
+
 ## Overview
 
 Traditional payment gateways (Razorpay, Cashfree, PayU, Stripe) lock your revenue into high fees, multi-day settlement delays, and sudden compliance freezes:
@@ -160,13 +169,13 @@ Every rupee paid goes straight from your customer's bank account to your bank ac
 
 No more fake orders, bot spam, or fraudulent phone numbers. Before a customer can enter the checkout queue, the gateway delivers a cryptographically random 6-digit OTP directly to their WhatsApp app using the embedded Baileys/Berry Protocol socket. Verified customer profiles are remembered in browser `localStorage`.
 
-### 3. Deterministic Single-Slot FIFO Queue Engine
+### 3. Deterministic Unique-Amount Slots with FIFO Queue Engine
 
 Because standard UPI alerts do not carry arbitrary merchant metadata, multiple concurrent transactions with identical amounts could create attribution confusion. YOUPI PG solves this with a mathematical invariant:
 
-- **Only ONE customer can pay on a VPA at a time.**
-- Other buyers wait in a database-backed FIFO queue with live position streaming.
-- This queue design is intended to reduce ambiguity when matching incoming payments.
+- **Every customer paying on a VPA at the same time pays a distinct exact amount** (order amount + a 0–99 paise suffix), so each bank alert matches exactly one session.
+- `PAYMENT_MAX_CONCURRENT_SLOTS` sets how many customers may pay at once (default 1, up to 100); further buyers wait in a database-backed FIFO queue with live position streaming.
+- This design removes ambiguity when matching incoming payments without any aggregator.
 
 ### 4. Native Android Observer APK (`com.youpi.observer`)
 
@@ -651,6 +660,7 @@ Deep-dive engineering manuals and operational runbooks are available in the [`/d
 | [`docs/ANDROID_MOBILE_APP.md`](docs/ANDROID_MOBILE_APP.md)                 | Native Android Kotlin Observer APK guide & permissions     |
 | [`docs/OBSERVERS_SETUP.md`](docs/OBSERVERS_SETUP.md)                       | Complete setup for Gmail, Google Messages & Android        |
 | [`docs/MERCHANT_INTEGRATION.md`](docs/MERCHANT_INTEGRATION.md)             | Full developer integration guide, SDK methods & webhooks   |
+| [`docs/SHOPIFY_INTEGRATION.md`](docs/SHOPIFY_INTEGRATION.md)               | Shopify store connector (manual UPI method + bridge app)   |
 | [`docs/WHITE_LABEL.md`](docs/WHITE_LABEL.md)                               | White-label branding customizer, domains & Cloudflare      |
 | [`docs/OPERATIONS_TROUBLESHOOTING.md`](docs/OPERATIONS_TROUBLESHOOTING.md) | Production operations, logs, diagnostics & troubleshooting |
 | [`PAYMENT_INTEGRATION_GUIDE.md`](PAYMENT_INTEGRATION_GUIDE.md)             | Fins & Wings manual UPI checkout, webhook, and admin verification flow |

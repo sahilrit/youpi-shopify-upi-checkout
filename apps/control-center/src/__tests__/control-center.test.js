@@ -91,7 +91,7 @@ describe('Control Center Supervisor Integration Tests', () => {
     const res = await get('/api/services', ADMIN_AUTH);
     assert.equal(res.status, 200);
     assert.ok(Array.isArray(res.body));
-    assert.equal(res.body.length, 6);
+    assert.equal(res.body.length, 7);
 
     const ids = res.body.map(s => s.id);
     assert.ok(ids.includes('payment-api'));
@@ -100,6 +100,7 @@ describe('Control Center Supervisor Integration Tests', () => {
     assert.ok(ids.includes('gmail-observer'));
     assert.ok(ids.includes('sms-observer'));
     assert.ok(ids.includes('coin-wallet-store'));
+    assert.ok(ids.includes('shopify-bridge'));
 
     for (const s of res.body) {
       assert.equal(s.status, 'STOPPED');

@@ -72,6 +72,7 @@ export function registerPaymentRoutes(server, ctx) {
     const presentedMerchantKey = req.headers['x-merchant-key'] !== undefined
       ? req.headers['x-merchant-key']
       : undefined;
+    let merchantKeyAuthenticated = false;
     if (presentedMerchantKey !== undefined && presentedMerchantKey !== null) {
       const keyValid = typeof ctx.merchantRepo.verifyApiKey === 'function'
         && ctx.merchantRepo.verifyApiKey(merchant, String(presentedMerchantKey));
@@ -79,6 +80,7 @@ export function registerPaymentRoutes(server, ctx) {
         HttpServer.json(res, 401, { error: 'Invalid merchant key', code: 'INVALID_MERCHANT_KEY' });
         return;
       }
+      merchantKeyAuthenticated = true;
     } else if (!isAdminRequest(req)) {
       HttpServer.json(res, 401, {
         error: 'A server-side merchant API key is required.',
@@ -173,7 +175,25 @@ export function registerPaymentRoutes(server, ctx) {
       HttpServer.json(res, 400, { error: 'Unsupported payment method.' });
       return;
     }
-    const existing = ctx.sessionRepo.findByOrderId(merchant.id, body.orderId);
+    let existing = ctx.sessionRepo.findByOrderId(merchant.id, body.orderId);
+    // A merchant-vouched create (server-to-server, customer.verified) for an order whose session is
+    // still open means the merchant re-issued the payment page for the same buyer (e.g. "Open in
+    // Chrome" from an in-app browser, or "Try paying again"). The old session is bound to the
+    // previous browser, so it is cancelled and a fresh one issued instead of a 409 the buyer cannot
+    // act on. A PROCESSING session (Payment Done pressed, bank alert pending) is left alone.
+    const merchantReissue = (body.customer?.verified === true || body.customerVerified === true) && (merchantKeyAuthenticated || isAdminRequest(req));
+    if (existing && merchantReissue && [PaymentStatus.INITIATED, PaymentStatus.ACTIVE, PaymentStatus.QUEUED].includes(existing.status)
+      && existing.method === requestedMethod && existing.amountPaise === amountPaise) {
+      ctx.sessionRepo.transitionToTerminal(existing.id, PaymentStatus.CANCELLED, { reason: 'REPLACED_BY_MERCHANT_REISSUE', cancelledReason: 'REPLACED_BY_MERCHANT_REISSUE' });
+      if (ctx.timingEngine) {
+        try { ctx.timingEngine.cancelActiveTimer(existing.id); } catch { /* no timer */ }
+        if (typeof ctx.timingEngine.clearTimers === 'function') { try { ctx.timingEngine.clearTimers(existing.id); } catch { /* no timer */ } }
+      }
+      if (existing.receivingAccountId && ctx.queueEngine) ctx.queueEngine.promoteNext(existing.receivingAccountId);
+      if (ctx.eventEmitter) ctx.eventEmitter.emit('PAYMENT.CANCELLED', { paymentId: existing.id, orderId: existing.orderId, merchantId: existing.merchantId, amountPaise: existing.amountPaise, reason: 'REPLACED_BY_MERCHANT_REISSUE' });
+      if (ctx.auditRepo) ctx.auditRepo.log({ merchantId: merchant.id, entityType: 'PAYMENT_SESSION', entityId: existing.id, action: 'SESSION_REPLACED_BY_MERCHANT_REISSUE', actorType: 'MERCHANT', details: { orderId: body.orderId } });
+      existing = null;
+    }
     if (existing) {
       if (existing.method !== requestedMethod) {
         HttpServer.json(res, 409, { error: 'ORDER_PAYMENT_METHOD_MISMATCH', code: 'ORDER_PAYMENT_METHOD_MISMATCH' });
@@ -311,6 +331,60 @@ export function registerPaymentRoutes(server, ctx) {
       }
     }
 
+    // Merchant-vouched customer (server-to-server only). The merchant's own checkout already
+    // identified this buyer, so a merchant-key-authenticated create may mark them verified: the
+    // gateway finds-or-creates the customer, binds them to the session and issues a customer
+    // session token so the hosted checkout skips the WhatsApp OTP step.
+    let vouchedCustomerSession = null;
+    const vouched = (body.customer?.verified === true || body.customerVerified === true)
+      && (merchantKeyAuthenticated || isAdminRequest(req))
+      && ctx.customerRepo && ctx.customerSessionRepo;
+    if (vouched) {
+      const rawMobile = String(body.customer?.mobileNumber || body.customer?.phoneNumber || '');
+      const mobile = rawMobile.replace(/\D/g, '').replace(/^91(?=\d{10}$)/, '').slice(-10);
+      if (!/^[6-9]\d{9}$/.test(mobile)) {
+        HttpServer.json(res, 400, { error: 'A valid 10-digit Indian mobile number is required for a verified customer.', code: 'INVALID_CUSTOMER_MOBILE' });
+        return;
+      }
+      let vouchedCustomer = ctx.customerRepo.findByMobile(mobile);
+      if (!vouchedCustomer) {
+        const name = String(body.customer?.fullName || body.customer?.name || `Customer ${mobile.slice(-4)}`).trim();
+        // The mobile number is the buyer's identity here; the email is optional extra. If the email is
+        // already on another customer (a retry with a corrected phone number, or a shared family
+        // email), register the new mobile without it rather than refusing the payment.
+        let email = body.customer?.email || undefined;
+        if (email && ctx.customerRepo.findByEmail && ctx.customerRepo.findByEmail(email)) email = undefined;
+        try {
+          vouchedCustomer = ctx.customerRepo.create({ name, email, mobileNumber: mobile, isPhoneVerified: true });
+        } catch (err) {
+          if (/customers\.email|Invalid email/i.test(err.message) && email) {
+            try { vouchedCustomer = ctx.customerRepo.create({ name, mobileNumber: mobile, isPhoneVerified: true }); } catch (err2) { err = err2; }
+          }
+          if (!vouchedCustomer) {
+            HttpServer.json(res, 400, { error: `Could not register verified customer: ${err.message}` });
+            return;
+          }
+        }
+      }
+      customerId = vouchedCustomer.id;
+      vouchedCustomerSession = ctx.customerSessionRepo.create({
+        customerId: vouchedCustomer.id,
+        ipAddress: req.socket?.remoteAddress || null,
+        userAgent: `merchant-vouched/${merchant.id}`
+      });
+      if (ctx.auditRepo) {
+        ctx.auditRepo.log({
+          merchantId: merchant.id,
+          entityType: 'CUSTOMER',
+          entityId: vouchedCustomer.id,
+          action: 'CUSTOMER_MERCHANT_VOUCHED_LOGIN',
+          actorType: 'MERCHANT',
+          actorId: merchant.id,
+          details: { mobileNumber: mobile, orderId: body.orderId }
+        });
+      }
+    }
+
     // Server-side Ban Enforcement (Section 3)
     if (customerId && ctx.customerRepo && ctx.customerRepo.isBanned(customerId)) {
       HttpServer.json(res, 403, {
@@ -325,7 +399,39 @@ export function registerPaymentRoutes(server, ctx) {
     // Check if customer already has an active payment session on another device (CASE 3)
     if (customerId && ctx.sessionRepo) {
       const activeForCust = ctx.sessionRepo.findActiveForCustomer ? ctx.sessionRepo.findActiveForCustomer(customerId) : null;
-      if (activeForCust) {
+      if (activeForCust && vouched) {
+        // The merchant's own checkout started a fresh payment for a buyer who still has a live
+        // session (they went back and submitted again). The newest checkout is the one they are
+        // looking at, so the earlier session is cancelled instead of blocking them with a 409.
+        ctx.sessionRepo.transitionToTerminal(activeForCust.id, PaymentStatus.CANCELLED, {
+          reason: 'REPLACED_BY_NEW_MERCHANT_CHECKOUT',
+          cancelledReason: 'REPLACED_BY_NEW_MERCHANT_CHECKOUT'
+        });
+        if (ctx.timingEngine) {
+          try { ctx.timingEngine.cancelActiveTimer(activeForCust.id); } catch { /* no timer */ }
+          if (typeof ctx.timingEngine.clearTimers === 'function') { try { ctx.timingEngine.clearTimers(activeForCust.id); } catch { /* no timer */ } }
+        }
+        if (activeForCust.receivingAccountId && ctx.queueEngine) ctx.queueEngine.promoteNext(activeForCust.receivingAccountId);
+        if (ctx.eventEmitter) {
+          ctx.eventEmitter.emit('PAYMENT.CANCELLED', {
+            paymentId: activeForCust.id,
+            orderId: activeForCust.orderId,
+            merchantId: activeForCust.merchantId,
+            amountPaise: activeForCust.amountPaise,
+            reason: 'REPLACED_BY_NEW_MERCHANT_CHECKOUT'
+          });
+        }
+        if (ctx.auditRepo) {
+          ctx.auditRepo.log({
+            merchantId: merchant.id,
+            entityType: 'PAYMENT_SESSION',
+            entityId: activeForCust.id,
+            action: 'SESSION_REPLACED_BY_NEW_MERCHANT_CHECKOUT',
+            actorType: 'MERCHANT',
+            details: { customerId, newOrderId: body.orderId }
+          });
+        }
+      } else if (activeForCust) {
         if (activeForCust.deviceId && (!deviceId || deviceId !== activeForCust.deviceId)) {
           HttpServer.json(res, 409, {
             error: 'DUPLICATE_SESSION_DETECTED',
@@ -403,7 +509,8 @@ export function registerPaymentRoutes(server, ctx) {
       currency: session.currency,
       status: queueResult.status,
       queuePosition: queueResult.queuePosition,
-      checkoutUrl: `${resolveCheckoutBaseUrl(merchant)}/checkout/${session.id}`
+      checkoutUrl: `${resolveCheckoutBaseUrl(merchant)}/checkout/${session.id}`,
+      ...(vouchedCustomerSession ? { customerToken: vouchedCustomerSession.token, customerVerified: true } : {})
     });
   });
 

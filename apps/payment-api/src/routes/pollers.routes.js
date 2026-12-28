@@ -97,7 +97,7 @@ export function registerPollerRoutes(server, ctx) {
     const sixtySecsAgo = new Date(Date.now() - 60000).toISOString();
     const queryParams = filterAccountId ? [sixtySecsAgo, filterAccountId] : [sixtySecsAgo];
     const activeSessions = ctx.db.query(`
-      SELECT id, order_id, receiving_account_id, amount_paise, status, verification_level, expires_at, processing_expires_at, completed_at
+      SELECT id, order_id, receiving_account_id, amount_paise, charge_amount_paise, status, verification_level, expires_at, processing_expires_at, completed_at
       FROM payment_sessions
       WHERE (status IN ('ACTIVE', 'PROCESSING')
          OR (status = 'SUCCESS' AND verification_level < 2 AND completed_at >= ?))
@@ -109,8 +109,10 @@ export function registerPollerRoutes(server, ctx) {
       id: s.id,
       orderId: s.order_id,
       receivingAccountId: s.receiving_account_id,
-      amount: toRupeesString(s.amount_paise),
-      amountPaise: Number(s.amount_paise),
+      // Observers scan for the exact payable figure (order amount + unique paise suffix).
+      amount: toRupeesString(s.charge_amount_paise ?? s.amount_paise),
+      amountPaise: Number(s.charge_amount_paise ?? s.amount_paise),
+      orderAmountPaise: Number(s.amount_paise),
       status: s.status,
       verificationLevel: s.verification_level || 0,
       expiresAt: s.expires_at,
