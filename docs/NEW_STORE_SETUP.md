@@ -64,6 +64,12 @@ WITH_DATA=1 scripts/deploy/push.sh <ip> ~/.ssh/id_ed25519       # FIRST deploy o
 scripts/deploy/push.sh <ip> ~/.ssh/id_ed25519                   # every later deploy (code only)
 ```
 
+No Cloudflare? `CLOUDFLARE_DOMAIN` is just the bare domain name: any DNS provider works. Point A records
+for `pay.<domain>` and `upi.<domain>` at the server and terminate TLS with nginx + certbot instead of a tunnel
+(`proxy_pass http://127.0.0.1:7000` and `:6200`, `proxy_buffering off`, long `proxy_read_timeout`). On a shared
+server that already runs other Node apps, skip `server-setup.sh` (it enables ufw and installs Node system-wide):
+unpack Node 24 into `/opt/node24` and point the systemd unit's `ExecStart` at `/opt/node24/bin/node`.
+
 Cloudflare Tunnel (once): `cloudflared tunnel create youpi-gateway`, route `pay.<domain>` →
 `http://localhost:7000`, `upi.<domain>` → `http://localhost:6200`, `pay-api.<domain>` →
 `http://localhost:6100`, then pass the tunnel's config directory as the 3rd argument of `push.sh` so it
@@ -125,6 +131,13 @@ curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
   -d '{"merchantId":"<id>","businessName":"Your Brand","webhookUrl":"https://upi.<domain>/youpi/webhook","webhookSecret":"<YOUPI_WEBHOOK_SECRET>"}' \
   http://127.0.0.1:6100/api/v1/admin/merchant-settings
 ```
+
+**Order matters:** saving `webhookSecret` through merchant-settings resets the merchant API key (legacy
+behaviour of the merchant repository), so run the `merchant-key/rotate` call *after* merchant-settings,
+or rotate again afterwards, and put the returned `merchantKey` in `YOUPI_MERCHANT_API_KEY`. The `merchantKey`
+echoed by merchant-settings itself can be stale. Setting `DEFAULT_APP_NAME` before the first boot matters
+too: the first start copies it into the merchant branding (`appName`, trust badge, footer); change it later
+with `{"merchantId":"<id>","branding":{"appName":"…","trustBadgeText":"…","footerGuarantee":"…"}}`.
 
 (The same settings are editable in Merchant Admin on port 6001, reachable with `ssh -L 6001:127.0.0.1:6001`.)
 
