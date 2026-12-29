@@ -5,7 +5,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>{{MERCHANT_NAME}} · {{APP_NAME}} Checkout</title>
-  <link rel="stylesheet" href="/css/checkout.css">
+  <link rel="stylesheet" href="/css/checkout.css?v={{ASSET_VERSION}}">
 {{META_PIXEL_HEAD}}
 </head>
 
@@ -2694,6 +2694,11 @@
       if (kind === 'ios') return target.replace(/^https:\/\//, 'x-safari-https://');
       return null;
     }
+    // The QR image sits inside a flex card; anything injected around it must go outside the card so
+    // it is never laid out as an extra column (the card stacks on phones, see renderMobileQrActions).
+    function qrCardOf(box) {
+      return (box && box.closest && box.closest('.ypg-qr-card-container')) || box;
+    }
     function renderInAppBrowserBanner(data) {
       const kind = inAppBrowserKind();
       const box = document.getElementById('qrImageContainer');
@@ -2708,7 +2713,7 @@
       el.innerHTML = `<strong>Paying from Instagram/Facebook?</strong> Its built-in browser can block UPI apps and downloads. ` +
         `<a id="ypgOpenInBrowser" href="${escapeHtml(url)}" style="display:inline-block;margin-top:6px;padding:9px 12px;border-radius:10px;background:#1d4ed8;color:#fff;font-weight:700;text-decoration:none">Open in ${kind === 'ios' ? 'Safari' : 'Chrome'} to pay</a>` +
         `<div style="margin-top:6px;color:#3b5bb5">Or use the ⋯ menu at the top right → <strong>Open in browser</strong>.</div>`;
-      box.insertAdjacentElement('beforebegin', el);
+      qrCardOf(box).insertAdjacentElement('beforebegin', el);
       el.querySelector('#ypgOpenInBrowser').addEventListener('click', () => pageEvent('open_browser', kind));
     }
 
@@ -2751,7 +2756,7 @@
         link.id = 'ypgClaimLink';
         link.style.cssText = 'margin:12px 0 4px;text-align:center;font-size:13px;color:#444';
         const hint = document.getElementById('ypgExactAmountHint');
-        (hint || box).insertAdjacentElement('afterend', link);
+        (hint || qrCardOf(box)).insertAdjacentElement('afterend', link);
       }
       link.innerHTML = `Already paid but this page did not update? <a href="${escapeHtml(url)}" style="color:#2563eb;font-weight:700;text-decoration:underline">Enter your UPI transaction ID</a>`;
       link.querySelector('a').addEventListener('click', () => pageEvent('claim_link'));
@@ -2768,8 +2773,8 @@
       if (!hint) {
         hint = document.createElement('div');
         hint.id = 'ypgExactAmountHint';
-        hint.style.cssText = 'margin:10px 0 2px;padding:10px 12px;border-radius:10px;background:#fff8e1;border:1px solid #ffe08a;font-size:13px;line-height:1.45;color:#5b4400;text-align:left';
-        box.insertAdjacentElement('afterend', hint);
+        hint.style.cssText = 'margin:-6px 0 12px;padding:10px 12px;border-radius:10px;background:#fff8e1;border:1px solid #ffe08a;font-size:13px;line-height:1.45;color:#5b4400;text-align:left';
+        qrCardOf(box).insertAdjacentElement('afterend', hint);
       }
       const orderAmount = data.orderAmount ? `₹${escapeHtml(String(data.orderAmount))}` : 'your order total';
       hint.innerHTML = `Pay exactly <strong>₹${escapeHtml(String(data.amount))}</strong>. The extra ${jitter} paise on top of ${orderAmount} is a payment reference that lets us confirm your order automatically. Do not round it.`;
@@ -2787,11 +2792,16 @@
       if (logos && logos.parentElement) logos.parentElement.style.display = 'none';
       const intentBtn = document.getElementById('btnMobileUpiIntent');
       if (intentBtn) intentBtn.style.display = 'none';
+      // Stack the card (QR on top, this block full-width below) and drop the desktop-only copy
+      // ("tap an app logo", the generic step card) that this block replaces.
+      const card = qrCardOf(box);
+      if (card !== box) card.classList.add('ypg-qr-card-stacked');
+      document.querySelectorAll('.ypg-instructions-card').forEach(el => { el.style.display = 'none'; });
       let block = document.getElementById('ypgMobileQrActions');
       if (!block) {
         block = document.createElement('div');
         block.id = 'ypgMobileQrActions';
-        block.style.cssText = 'margin:12px 0 4px;';
+        block.style.cssText = 'margin:0;width:100%;';
         box.insertAdjacentElement('afterend', block);
       }
       // The state is polled every few seconds; only rebuild when amount or payee changed so button

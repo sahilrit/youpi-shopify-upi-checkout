@@ -571,6 +571,41 @@
       overflow: hidden;
     }
 
+    /* Phones (and the mobile layout the page switches on by user agent): stack the card. The page
+       injects the Download QR / Copy UPI ID / CRED block into this card next to the QR image, so the
+       desktop row layout would squeeze it into a narrow column beside a tiny QR. */
+    @media (max-width: 767px) {
+      .ypg-qr-card-container {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 12px;
+      }
+    }
+
+    .ypg-qr-card-container.ypg-qr-card-stacked {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 12px;
+    }
+
+    @media (max-width: 767px) {
+      .ypg-qr-image-box {
+        width: 200px;
+        height: 200px;
+        margin: 0 auto;
+      }
+    }
+
+    .ypg-qr-card-stacked .ypg-qr-image-box {
+      width: 200px;
+      height: 200px;
+      margin: 0 auto;
+    }
+
+    .ypg-qr-card-stacked .ypg-qr-details-col {
+      display: none;
+    }
+
     .ypg-qr-prompt-title {
       font-size: 14px;
       font-weight: 600;

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { generateQrSvg, generateStandSvg, generateStandHtml, formatIndianMobile } from '@youpi/core';
 import { getInternalServiceToken, buildStandUpiUri, toPaise } from '@youpi/common';
+import { createHash } from 'node:crypto';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -165,6 +166,15 @@ if (!process.env.BASE_PAYMENT_API_URL && typeof process.loadEnvFile === 'functio
   } catch {}
 }
 
+/** Short content hash of a static asset, used as its cache-busting query string. */
+export function assetVersionOf(filePath) {
+  try {
+    return createHash('sha256').update(fs.readFileSync(filePath)).digest('hex').slice(0, 10);
+  } catch {
+    return String(Date.now());
+  }
+}
+
 /** Meta Pixel base code + AddPaymentInfo for the payment page. Empty when META_PIXEL_ID is unset. */
 function metaPixelHead(pixelId, state) {
   const id = String(pixelId || '').replace(/[^0-9]/g, '');
@@ -204,6 +214,9 @@ export class CheckoutServer {
     this.htmlTemplatePath = path.join(__dirname, 'views', 'checkout.html');
     this.sdkScriptPath = path.join(__dirname, 'sdk', 'youpi-checkout.js');
     this.template = fs.readFileSync(this.htmlTemplatePath, 'utf8');
+    // Static assets are served with a one-day cache; the stylesheet link carries a content hash so a
+    // deploy that changes the CSS is picked up by returning browsers (and in-app webviews) at once.
+    this.assetVersion = assetVersionOf(path.join(__dirname, '..', 'public', 'css', 'checkout.css'));
   }
 
   async fetchPaymentState(paymentId) {
@@ -292,6 +305,7 @@ export class CheckoutServer {
     return renderTemplate(html, {
       PAYMENT_ID: paymentId,
       API_BASE_URL: clientApiBase,
+      ASSET_VERSION: this.assetVersion,
       APP_NAME: appName,
       PRIMARY_COLOR: primaryColor,
       FOOTER_GUARANTEE: footerGuarantee,
